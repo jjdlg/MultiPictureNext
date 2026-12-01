@@ -2,9 +2,11 @@ package com.multipicture.next.wallpaper
 
 import android.app.WallpaperManager
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.content.SharedPreferences
 import android.graphics.Canvas
 import android.graphics.Color
@@ -156,6 +158,16 @@ class MultiPictureWallpaperService : WallpaperService() {
         // ---- 图片索引（当前显示第几张） ----
         private var currentIndex = 0
         private var lockIndex = 0
+
+        /**
+         * 上次退出/被系统回收前显示的那一张（key + 序号）。
+         *
+         * 40 万张的索引表本身就有上百 MB 常驻内存，内存紧张时系统会回收壁纸进程；没有这份记录，
+         * 进程重启后 `currentIndex` 从 0 开始，观感就是「卡一下之后回到刚设壁纸时那张」。
+         */
+        private var restoreKey: String? = prefs.getString(WallpaperPrefs.KEY_LAST_SHOWN_KEY, null)
+        private var restoreIndex: Int = prefs.getInt(WallpaperPrefs.KEY_LAST_SHOWN_INDEX, 0)
+        private var positionRestored = false
 
         // ---- 自动切换计时 ----
         // 初始化为当前时间，防止 elapsed=now-0 导致首次 scheduleAutoSwitch delay=0 无限循环
@@ -385,8 +397,32 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         // ================= 生命周期 =================
 
+        /**
+         * 内存压力回调：WallpaperService.Engine 本身没有 onTrimMemory，
+         * 通过 `Context.registerComponentCallbacks` 挂到 Service 上，销毁时再摘掉。
+         */
+        private val memoryCallback = object : ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+            override fun onLowMemory() = handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+            override fun onTrimMemory(level: Int) = handleTrimMemory(level)
+        }
+
+        /**
+         * 系统内存吃紧时主动放弃解码缓存。
+         *
+         * 40 万张的索引表本身很大，若继续死守 LruCache，整进程会被 LMK 直接回收 →
+         * 表现为「卡死后回到刚设壁纸时那张」；主动让出缓存能把这种情况推迟到很久之后。
+         */
+        private fun handleTrimMemory(level: Int) {
+            if (level < ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) return
+            failed.clear()
+            cache.evictAll()
+            lastDrawnPic = null
+        }
+
         override fun onCreate(surfaceHolder: SurfaceHolder) {
             super.onCreate(surfaceHolder)
+            service.registerComponentCallbacks(memoryCallback)
             setTouchEventsEnabled(config.doubleTap)
             setOffsetNotificationsEnabled(true)
             prefs.registerOnSharedPreferenceChangeListener(this)
@@ -398,6 +434,7 @@ class MultiPictureWallpaperService : WallpaperService() {
         }
 
         override fun onDestroy() {
+            service.unregisterComponentCallbacks(memoryCallback)
             prefs.unregisterOnSharedPreferenceChangeListener(this)
             unregisterPowerSaveReceiver()
             stopFrames()
@@ -438,7 +475,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                 shownX = rawX
                 refreshDisplaySize()
                 val now = SystemClock.elapsedRealtime()
-                if (scan != null && !isScanningMain && now - lastScanAt > RESCAN_INTERVAL_MS) {
+                if (scan != null && !isScanningMain && now - lastScanAt > rescanIntervalMs()) {
                     // 后台静默刷新，不清空当前列表、不重置当前索引
                     rescan(lock = false, resetList = false)
                     if (config.lockEnabled && !isScanningLock) {
@@ -780,7 +817,22 @@ class MultiPictureWallpaperService : WallpaperService() {
             if (usingLock) lockIndex = targetBase else currentIndex = targetBase
             pendingSwitchBase = -1
             pendingSwitchKey = null
+            rememberPosition(usingLock, targetBase)
             beginTransition(oldPic)
+        }
+
+        /**
+         * 记录当前显示的那张，供进程被回收后恢复。
+         *
+         * 只记桌面图源（锁屏图源与桌面共用一份位置没有意义）；`apply()` 异步落盘，不阻塞绘制。
+         */
+        private fun rememberPosition(usingLock: Boolean, index: Int) {
+            if (usingLock) return
+            val key = images.getOrNull(index)?.key ?: return
+            prefs.edit()
+                .putString(WallpaperPrefs.KEY_LAST_SHOWN_KEY, key)
+                .putInt(WallpaperPrefs.KEY_LAST_SHOWN_INDEX, index)
+                .apply()
         }
 
         /**
@@ -802,6 +854,18 @@ class MultiPictureWallpaperService : WallpaperService() {
             val oldPic = lastDrawnPic
             commitSwitch(usingLock, base, oldPic)
             drawFrame(force = true)
+        }
+
+        /**
+         * 重扫间隔随图库规模放大。
+         *
+         * 42 万张全量重扫要遍历 42 万个目录项并做一次全量排序，每 10 分钟来一次会让解码线程
+         * 长时间抢不到 CPU（观感就是「卡死」），因此按规模放宽到 30 / 60 分钟。
+         */
+        private fun rescanIntervalMs(): Long = when {
+            images.size > 200_000 -> 60 * 60_000L
+            images.size > 50_000 -> 30 * 60_000L
+            else -> RESCAN_INTERVAL_MS
         }
 
         /** 取出预取的下一张；列表已变（重扫/切换图源）时丢弃。 */
@@ -1171,6 +1235,7 @@ class MultiPictureWallpaperService : WallpaperService() {
             if (cache.get(ref.key) != null) {
                 pageOverrides[page] = target
                 clearPendingPage()
+                rememberPosition(false, target)
                 drawFrame(force = true)
             } else {
                 pendingPage = page
@@ -1952,6 +2017,19 @@ class MultiPictureWallpaperService : WallpaperService() {
                         scan = result
                         // 与 onVisibilityChanged 统一使用 elapsedRealtime 时钟基准
                         lastScanAt = SystemClock.elapsedRealtime()
+                        // 进程重启后的首次扫描：续上上次显示的位置（找不到 key 时退回记录的序号）
+                        if (!positionRestored) {
+                            positionRestored = true
+                            val restoredKey = restoreKey
+                            val sortedNow = (result as? ScanResult.Success)?.images
+                            if (restoredKey != null && !sortedNow.isNullOrEmpty()) {
+                                val found = sortedNow.indexOfFirst { it.key == restoredKey }
+                                currentIndex = if (found >= 0) found else restoreIndex.coerceIn(0, sortedNow.lastIndex)
+                            }
+                        }
+                        // 图库越大，索引常驻内存越多：把解码缓存预算让出来，降低整进程被 LMK 回收的概率
+                        if (images.size > 200_000) cache.resize(cacheBudgetBytes() / 8)
+                        else cache.resize(cacheBudgetBytes() / 4)
                         // 排序完成后以完整有序列表替换，按 key 重映射索引
                         val sorted = (result as? ScanResult.Success)?.images
                         if (sorted != null) {

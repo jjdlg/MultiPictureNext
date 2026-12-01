@@ -133,6 +133,10 @@ object WallpaperPrefs {
     const val KEY_LOCK_FOLDER_URI = "lock_folder_tree_uri"
     const val KEY_LOCK_FOLDER_PATH = "lock_folder_path"
     const val KEY_LOCK_SCALE_MODE = "lock_scale_mode"
+
+    /** 上次真正显示出来的图片（key / index）：进程被系统回收后据此续上，避免回到第一张。 */
+    const val KEY_LAST_SHOWN_KEY = "last_shown_key"
+    const val KEY_LAST_SHOWN_INDEX = "last_shown_index"
     const val KEY_TRANSITION = "transition_mode"
     const val KEY_TRANSITION_DURATION = "transition_duration"
     const val KEY_SCREEN_TRANSITION = "screen_transition"

@@ -20,15 +20,20 @@ import kotlin.random.Random
 class ImageRef(
     val name: String,
     val lastModified: Long,
-    private val file: File?,
+    private val path: String?,
     private val tree: Uri?,
     private val docId: String?,
 ) {
-    /** 缓存键：位置 + 修改时间，文件被替换后会自动重新解码。 */
-    val key: String = (file?.absolutePath ?: (docId ?: tree.toString())) + "@" + lastModified
+    /**
+     * 缓存键：位置 + 修改时间，文件被替换后会自动重新解码。
+     *
+     * 40 万张量级下这里只保存一个路径字符串（不再额外持有 `File` 对象——`File` 内部会再存一份
+     * 等长的路径字符串），单张因此少约 200 字节，整库可省 60~80 MB 常驻内存。
+     */
+    val key: String = (path ?: (docId ?: tree.toString())) + "@" + lastModified
 
     fun open(context: Context): InputStream? = when {
-        file != null -> FileInputStream(file)
+        path != null -> FileInputStream(File(path))
         tree != null && docId != null ->
             context.contentResolver.openInputStream(
                 DocumentsContract.buildDocumentUriUsingTree(tree, docId),
@@ -267,7 +272,7 @@ object FolderScanner {
                 when {
                     f.name.startsWith(".") -> {}
                     f.isFile && isImageName(f.name) -> {
-                        val ref = ImageRef(f.name, f.lastModified(), f, null, null)
+                        val ref = ImageRef(f.name, f.lastModified(), f.absolutePath, null, null)
                         out += ref
                         batcher.add(ref)
                     }
