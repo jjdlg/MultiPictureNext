@@ -22,24 +22,3 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 For more information, please refer to <https://unlicense.org>
-
--------------------------------------------------------------------------------
-上游来源与致谢 / Attribution
-
-MultiPictureNext 是「MultiPicture Live Wallpaper」的 Kotlin / Compose 重写实现，
-功能设计、交互逻辑与视觉思路均复刻并致敬自：
-
-  · MultiPicture Live Wallpaper（原始 Java 实现）
-    作者：tamanegi
-    项目页：http://www.tamanegi.org/prog/android-apps/
-    授权声明：public domain（上游 NOTICE 文件原文为
-    "MultiPicture Live Wallpaper is in public domain."）
-
-  · https://github.com/lllllT/MultiPictureLiveWallpaper
-    维护者：lllllT（本项目参照的 Java 版本）
-
-上游为公有领域（public domain）作品，本项目据此同样以公有领域方式发布：
-任何人可自由使用、修改、再发布本仓库中的 Kotlin / Compose 源码。
-本项目代码为独立重写，不包含上游 Java 源码的副本。
-
-界面基础组件来自 Miuix（top.yukonga.miuix.kmp），遵循其自身的开源许可。

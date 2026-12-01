@@ -287,3 +287,5 @@ app/src/main/java/com/multipicture/next/
 ## 许可证
 
 [Unlicense](./LICENSE)（公有领域）。上游原始项目同为 public domain，本项目据此以相同方式发布。
+
+完整的来源说明与署名列在 [NOTICE.md](./NOTICE.md)。
