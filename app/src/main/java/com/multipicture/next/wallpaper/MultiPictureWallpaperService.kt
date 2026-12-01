@@ -246,6 +246,9 @@ class MultiPictureWallpaperService : WallpaperService() {
         private var pendingSwitchBase = -1
         private var pendingSwitchKey: String? = null
 
+        /** 待提交目标的记录时间（elapsedRealtime），配合 [PENDING_TIMEOUT_MS] 做看门狗。 */
+        private var pendingSince = 0L
+
         /** 上一次真正触发切图的时间（uptimeMillis），用于双击切图的冷却窗口。 */
         private var lastSwitchTriggerAt = 0L
 
@@ -518,12 +521,15 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         private fun handleTap(state: TapState, x: Float, y: Float) {
             val now = SystemClock.uptimeMillis()
-            // 防止同一双击同时经由 onTouchEvent 与 onCommand 触发两次切图
-            if (now - lastDoubleTapAt < DOUBLE_TAP_COOLDOWN_MS) return
             val dx = x - state.x
             val dy = y - state.y
             val distSq = dx * dx + dy * dy
             val dt = now - state.time
+            // 部分桌面会把一次轻点同时经 onTouchEvent 与 onCommand 派发两遍（间隔只有几毫秒）。
+            // 这种“重复事件”不能覆盖掉上一拍的记录，否则双击永远凑不齐两拍。
+            if (state.time > 0L && dt in 0L until DOUBLE_TAP_MIN_MS) return
+            // 防止同一双击同时经由两条通道各触发一次切图（只拦已完成的双击，不再拦截记录）
+            if (now - lastDoubleTapAt < DOUBLE_TAP_COOLDOWN_MS) return
             if (state.time > 0L && dt in DOUBLE_TAP_MIN_MS..DOUBLE_TAP_MAX_MS && distSq <= doubleTapSlopSq) {
                 // 双击确认：切到下一张并重置自动切图倒计时
                 lastDoubleTapAt = now
@@ -667,7 +673,8 @@ class MultiPictureWallpaperService : WallpaperService() {
             val pendingValid = pendingSwitchBase in list.indices &&
                 pendingSwitchKey != null &&
                 list[pendingSwitchBase].key == pendingSwitchKey &&
-                failed[pendingSwitchKey!!] == null
+                failed[pendingSwitchKey!!] == null &&
+                SystemClock.elapsedRealtime() - pendingSince < PENDING_TIMEOUT_MS
             if (!pendingValid) {
                 pendingSwitchBase = -1
                 pendingSwitchKey = null
@@ -696,6 +703,7 @@ class MultiPictureWallpaperService : WallpaperService() {
             if (cache.get(list[targetBase].key) == null) {
                 pendingSwitchBase = targetBase
                 pendingSwitchKey = list[targetBase].key
+                pendingSince = SystemClock.elapsedRealtime()
                 pictureAt(currentDisplayIndex(list.size, targetBase, x), list)
                 scheduleFrame()
                 return
@@ -1828,7 +1836,12 @@ class MultiPictureWallpaperService : WallpaperService() {
             val exif = config.respectExif
             val blur = config.background == BackgroundMode.BLUR
             decodeHandler.post {
-                if (gen != decodeGen) return@post
+                if (gen != decodeGen) {
+                    // 代际已变（缩放方式 / 视口重建）：这条解码结果作废，但必须把 key 从
+                    // “解码中”集合里摘掉，否则该图之后永远不会再被解码，切到它就一直卡住。
+                    pending.remove(ref.key)
+                    return@post
+                }
                 val pic = try {
                     BitmapLoader.decode(service, ref, vw, vh, mode, exif, blur)
                 } catch (t: Throwable) {
@@ -1930,7 +1943,7 @@ class MultiPictureWallpaperService : WallpaperService() {
         const val RANDOM_HISTORY = 8
 
         /** 单次轻点按下到抬起的最大时长（ms），过滤长按。 */
-        const val TAP_MAX_DURATION_MS = 300L
+        const val TAP_MAX_DURATION_MS = 400L
 
         /**
          * 双击切图的冷却窗口（ms）：窗口内再次双击只当作无效手势，不触发切图。
@@ -1941,11 +1954,14 @@ class MultiPictureWallpaperService : WallpaperService() {
          */
         const val SWITCH_COOLDOWN_MS = 420L
 
+        /** 待提交目标最多等待多久（ms）：超时视为解码异常，直接放弃，避免双击彻底失效。 */
+        const val PENDING_TIMEOUT_MS = 3_000L
+
         /** 双击判定：两次点击时间差下限（ms），与系统 ViewConfiguration.DOUBLE_TAP_MIN_TIME 对齐。 */
         const val DOUBLE_TAP_MIN_MS = 40L
 
         /** 双击判定：两次点击时间差上限（ms）。 */
-        const val DOUBLE_TAP_MAX_MS = 500L
+        const val DOUBLE_TAP_MAX_MS = 600L
 
         /** 双击触发后的去重冷却窗口（ms），避免 onTouchEvent 与 onCommand 重复触发。 */
         const val DOUBLE_TAP_COOLDOWN_MS = 250L
