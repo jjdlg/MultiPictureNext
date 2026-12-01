@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标前景：三张叠放的照片卡片 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M36,30h36a4,4 0,0 1,4 4v32a4,4 0,0 1,-4 4h-36a4,4 0,0 1,-4 -4v-32a4,4 0,0 1,4 -4z" />
+    <path
+        android:fillColor="#99FFFFFF"
+        android:pathData="M32,35h40a4,4 0,0 1,4 4v32a4,4 0,0 1,-4 4h-40a4,4 0,0 1,-4 -4v-32a4,4 0,0 1,4 -4z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M30,40h44a4,4 0,0 1,4 4v30a4,4 0,0 1,-4 4h-44a4,4 0,0 1,-4 -4v-30a4,4 0,0 1,4 -4z" />
+    <path
+        android:fillColor="#FF3482FF"
+        android:pathData="M32,74l12,-16l9,11l6,-7l13,12z" />
+    <path
+        android:fillColor="#FFFFB300"
+        android:pathData="M64,52m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+</vector>

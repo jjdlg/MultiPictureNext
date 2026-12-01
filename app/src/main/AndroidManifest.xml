@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- 动态壁纸能力：仅在支持动态壁纸的设备上安装 -->
+    <uses-feature
+        android:name="android.software.live_wallpaper"
+        android:required="true" />
+
+    <!--
+        存储权限策略（只读取用户指定文件夹的原路径，不复制原图、不扫描全盘）：
+        · Android 8–10（API 26–29）：READ_EXTERNAL_STORAGE
+        · Android 11+（API 30+）：推荐 MANAGE_EXTERNAL_STORAGE（所有文件访问），可按路径直接读取任意文件夹
+        · Android 13+（API 33+）：备选 READ_MEDIA_IMAGES（仅图片媒体文件）
+    -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MultiPictureNext"
+        android:requestLegacyExternalStorage="true"
+        tools:targetApi="35">
+
+        <!-- 设置主界面：桌面入口，同时作为壁纸选择器中的“设置”入口 -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.MultiPictureNext">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 动态壁纸服务 -->
+        <service
+            android:name=".wallpaper.MultiPictureWallpaperService"
+            android:exported="true"
+            android:label="@string/wallpaper_label"
+            android:permission="android.permission.BIND_WALLPAPER">
+            <intent-filter>
+                <action android:name="android.service.wallpaper.WallpaperService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.wallpaper"
+                android:resource="@xml/wallpaper" />
+        </service>
+    </application>
+</manifest>

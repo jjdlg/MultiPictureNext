@@ -1,0 +1,17 @@
+[versions]
+agp = "9.5.3"
+# Miuix 0.9.4 依赖 kotlin-stdlib 2.4.20，Compose 编译器插件需与之一致
+kotlin = "2.4.20"
+miuix = "0.9.4"
+activityCompose = "1.12.0"
+coreKtx = "1.16.0"
+
+[libraries]
+androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+miuix-ui = { group = "top.yukonga.miuix.kmp", name = "miuix-ui", version.ref = "miuix" }
+miuix-preference = { group = "top.yukonga.miuix.kmp", name = "miuix-preference", version.ref = "miuix" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

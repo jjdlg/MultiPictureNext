@@ -1,0 +1,1708 @@
+package com.multipicture.next.wallpaper
+
+import android.app.WallpaperManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Point
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
+import android.graphics.Shader
+import android.hardware.display.DisplayManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
+import android.service.wallpaper.WallpaperService
+import android.util.Log
+import android.util.LruCache
+import android.view.Choreographer
+import android.view.Display
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.ViewConfiguration
+import com.multipicture.next.R
+import com.multipicture.next.data.BackgroundMode
+import com.multipicture.next.data.FolderScanner
+import com.multipicture.next.data.ImageRef
+import com.multipicture.next.data.ScaleMode
+import com.multipicture.next.data.SortOrder
+import com.multipicture.next.data.ScanResult
+import com.multipicture.next.data.ScreenTransition
+import com.multipicture.next.data.TransitionMode
+import com.multipicture.next.data.WallpaperConfig
+import com.multipicture.next.data.WallpaperPrefs
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * 多图动态壁纸服务。
+ *
+ * 线程模型：所有绘制与状态都在主线程（WallpaperService 回调线程），按 Choreographer 帧节拍合并重绘；
+ * 文件夹扫描（scanThread）与图片解码（decodeThread）拆分为两个独立后台线程，
+ * 避免 20 万级图库扫描阻塞单张切图解码。
+ */
+class MultiPictureWallpaperService : WallpaperService() {
+
+    private lateinit var scanThread: HandlerThread
+    private lateinit var scanHandler: Handler
+    private lateinit var decodeThread: HandlerThread
+    private lateinit var decodeHandler: Handler
+
+    override fun onCreate() {
+        super.onCreate()
+        scanThread = HandlerThread("MultiPicture-Scanner", Process.THREAD_PRIORITY_BACKGROUND).also { it.start() }
+        scanHandler = Handler(scanThread.looper)
+        decodeThread = HandlerThread("MultiPicture-Decoder", Process.THREAD_PRIORITY_MORE_FAVORABLE).also { it.start() }
+        decodeHandler = Handler(decodeThread.looper)
+    }
+
+    override fun onDestroy() {
+        scanThread.quitSafely()
+        decodeThread.quitSafely()
+        super.onDestroy()
+    }
+
+    override fun onCreateEngine(): Engine = PictureEngine()
+
+    /** 双击判定状态：记录上一次轻点的时间与坐标（触摸通道与 onCommand 通道各自独立）。 */
+    private class TapState(var time: Long = 0L, var x: Float = 0f, var y: Float = 0f)
+
+    /**
+     * 一条倒影带（顶部或底部）的 [PorterDuff.Mode.DST_IN] 渐变缓存。
+     *
+     * Paint 上的 Xfermode 常驻、[colors] 数组只分配一次；Shader 只在几何/浓度变化时重建，
+     * 所以每帧绘制路径里不产生任何新对象。
+     */
+    private class MirrorGradient {
+        val paint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
+
+        /** 与 companion 中 [MIRROR_STOP_POSITIONS] 一一对应；长度不符时在 [applyMirrorGradient] 重建。 */
+        var colors = IntArray(5)
+        var gradTop = Float.NaN
+        var gradBottom = Float.NaN
+        var maxAlpha = -1
+        var downwards = false
+    }
+
+    inner class PictureEngine : Engine(), SharedPreferences.OnSharedPreferenceChangeListener {
+
+        private val service = this@MultiPictureWallpaperService
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val choreographer = Choreographer.getInstance()
+        private val prefs = WallpaperPrefs.prefs(service)
+        private var config: WallpaperConfig = WallpaperPrefs.load(prefs)
+        private val shuffleSeed = System.currentTimeMillis()
+        private val random = java.util.Random()
+
+        // ---- Surface 状态 ----
+        private var surfaceW = 0
+        private var surfaceH = 0
+        private var surfaceReady = false
+        private var visibleNow = false
+        private var isLockScreen = false
+        private var useHardwareCanvas = true
+        private var squareFixApplied = false
+        private val displaySize = Point()
+
+        // ---- 桌面滑动 offset ----
+        private var rawX = 0.5f
+        private var rawY = 0.5f
+        private var xStep = 0f
+        private var shownX = 0.5f
+        private var animating = false
+        private var animFrom = 0f
+        private var animTo = 0f
+        private var animStart = 0L
+        private var systemScrolls = false
+        private var frameScheduled = false
+        private val frameCallback = Choreographer.FrameCallback { onFrame() }
+
+        // ---- 图片列表与解码缓存（主图源） ----
+        private var scan: ScanResult? = null
+        private var images: ArrayList<ImageRef> = ArrayList()
+        @Volatile
+        private var scanGen = 0
+        private var lastScanAt = 0L
+
+        // ---- 锁屏图源 ----
+        private var lockScan: ScanResult? = null
+        private var lockImages: ArrayList<ImageRef> = ArrayList()
+        @Volatile
+        private var lockScanGen = 0
+
+        // ---- 扫描状态（流式扫描期间为 true） ----
+        private var isScanningMain = false
+        private var isScanningLock = false
+
+        // ---- 图片索引（当前显示第几张） ----
+        private var currentIndex = 0
+        private var lockIndex = 0
+
+        // ---- 自动切换计时 ----
+        // 初始化为当前时间，防止 elapsed=now-0 导致首次 scheduleAutoSwitch delay=0 无限循环
+        private var lastSwitchAt = SystemClock.elapsedRealtime()
+
+        // ---- 双击检测（触摸通道与 onCommand 通道独立状态，避免坐标空间/双派发互相覆盖） ----
+        private val touchTap = TapState()
+        private val commandTap = TapState()
+        private var lastDoubleTapAt = 0L
+        private var touchDownTime = 0L
+        private var touchDownX = 0f
+        private var touchDownY = 0f
+        private var touchMoved = false
+        private val touchSlopSq: Float
+        private val doubleTapSlopSq: Float
+
+        init {
+            val vc = ViewConfiguration.get(service)
+            val density = service.resources.displayMetrics.density
+            val touchSlop = vc.scaledTouchSlop.toFloat().coerceAtLeast(16f * density)
+            val doubleTapSlop = vc.scaledDoubleTapSlop.toFloat().coerceAtLeast(100f * density)
+            touchSlopSq = touchSlop * touchSlop
+            doubleTapSlopSq = doubleTapSlop * doubleTapSlop
+        }
+
+        /** 最近一次成功绘制的解码图：新图异步解码期间用于兜底，避免切图闪黑。 */
+        private var lastDrawnPic: DecodedPicture? = null
+
+        // ---- 过渡动画状态 ----
+        /** 正在淡出的旧图（过渡期间保持引用，结束后置 null 交还缓存管理）。 */
+        private var transitionOldPic: DecodedPicture? = null
+        private var transitionOldIndex = 0
+        private var transitionProgress = 0f    // 0..1，1 = 结束
+        private var transitionStart = 0L
+        private var inTransition = false
+        private val transitionRandom = java.util.Random()
+        /** RANDOM 模式下本次实际使用的类型（从 FADE/SLIDE/ZOOM/FLIP 中随机选）。 */
+        private var resolvedTransitionMode = TransitionMode.NONE
+
+        // ---- 屏间过渡（桌面翻页时相邻两屏各自的位移 / 缩放 / 透明度） ----
+        /** 随机模式下本轮待选的效果（不含 RANDOM 自身），按轮转顺序取用，取完一轮重新洗牌。 */
+        private val randomScreenTransitions = ScreenTransition.entries
+            .filter { it != ScreenTransition.RANDOM }
+            .toMutableList()
+        private var randomScreenTransitionIndex = -1
+        /** 本次翻页实际生效的效果：随机模式在翻页开始时确定，翻页过程中不再变化。 */
+        private var resolvedScreenTransition = ScreenTransition.FOLLOW
+        /** 上一次采样时是否已处于“两屏之间”，用于判定一次新翻页的开始（原版 is_in_transition 上升沿）。 */
+        private var screenScrollInProgress = false
+        // 当前这一屏的过渡参数（每帧复用，不分配对象）
+        private var screenTranslateX = 0f
+        private var screenTranslateY = 0f
+        private var screenScale = 1f
+        private var screenAlpha = 1f
+        private var screenHasClip = false
+        private val screenClipRect = RectF()
+
+        @Volatile
+        private var decodeGen = 0
+        private var decodeViewW = 0
+        private var decodeViewH = 0
+        private val pending = HashSet<String>()
+        private val failed = HashSet<String>()
+        private val cache = object : LruCache<String, DecodedPicture>(cacheBudgetBytes()) {
+            override fun sizeOf(key: String, value: DecodedPicture): Int = value.byteCount
+        }
+
+        // ---- 绘制辅助对象（复用，避免每帧分配） ----
+        private val viewport = RectF()
+        private val pageRect = RectF()
+        private val clipRect = RectF()
+        private val matrix = Matrix()
+        private val matrix2 = Matrix()   // 过渡第二图复用
+        private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+        private val bitmapPaintAlpha = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+        private val blurPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        // 背景压暗：真模糊底图 + 20% 暗色，既保证留白处有质感又不至于压死模糊纹理
+        private val dimPaint = Paint().apply { color = 0x33000000 }
+        private val messageBgPaint = Paint()
+        private val reflectPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+
+        /** 顶部 / 底部倒影各一份渐变遮罩缓存：DST_IN 常驻 Paint，Shader 只在几何变化时重建。 */
+        private val reflectionBottomGradient = MirrorGradient()
+        private val reflectionTopGradient = MirrorGradient()
+        private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+        private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xCCFFFFFF.toInt()
+            textAlign = Paint.Align.CENTER
+        }
+
+        // ================= 省电模式（暂停动画） =================
+
+        private val powerManager = service.getSystemService(PowerManager::class.java)
+        private var powerSaveActive = false
+        private var powerReceiverRegistered = false
+
+        private val powerSaveReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == PowerManager.ACTION_POWER_SAVE_MODE_CHANGED) {
+                    refreshPowerSaveState()
+                }
+            }
+        }
+
+        /** 省电开关打开且系统真的处于省电模式时：过渡动画与视差平滑全部降级为瞬间完成。 */
+        private fun animationsSuspended(): Boolean = config.powerSave && powerSaveActive
+
+        private fun registerPowerSaveReceiver() {
+            if (powerReceiverRegistered) return
+            val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            powerReceiverRegistered = try {
+                service.registerReceiver(powerSaveReceiver, filter, null, mainHandler)
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "register power save receiver failed", t)
+                false
+            }
+            refreshPowerSaveState()
+        }
+
+        private fun unregisterPowerSaveReceiver() {
+            if (!powerReceiverRegistered) return
+            powerReceiverRegistered = false
+            try {
+                service.unregisterReceiver(powerSaveReceiver)
+            } catch (t: Throwable) {
+                Log.w(TAG, "unregister power save receiver failed", t)
+            }
+        }
+
+        /** 主动查询 + 广播回调共用：状态切到省电时立即收敛正在跑的动画，把画面钉住。 */
+        private fun refreshPowerSaveState() {
+            val active = try {
+                powerManager?.isPowerSaveMode == true
+            } catch (_: Throwable) {
+                false
+            }
+            if (active == powerSaveActive) return
+            powerSaveActive = active
+            if (animationsSuspended()) {
+                if (animating) {
+                    shownX = animTo
+                    animating = false
+                }
+                if (inTransition) {
+                    inTransition = false
+                    transitionOldPic = null
+                }
+            }
+            scheduleFrame()
+        }
+
+        // ================= 生命周期 =================
+
+        override fun onCreate(surfaceHolder: SurfaceHolder) {
+            super.onCreate(surfaceHolder)
+            setTouchEventsEnabled(config.doubleTap)
+            setOffsetNotificationsEnabled(true)
+            prefs.registerOnSharedPreferenceChangeListener(this)
+            registerPowerSaveReceiver()
+            refreshDisplaySize()
+            applySquareSurfaceFix()
+            rescan(lock = false, resetList = true)
+            rescan(lock = true, resetList = true)
+        }
+
+        override fun onDestroy() {
+            prefs.unregisterOnSharedPreferenceChangeListener(this)
+            unregisterPowerSaveReceiver()
+            stopFrames()
+            scanGen++
+            lockScanGen++
+            invalidateDecoded()
+            super.onDestroy()
+        }
+
+        override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            super.onSurfaceChanged(holder, format, width, height)
+            surfaceW = width
+            surfaceH = height
+            surfaceReady = true
+            refreshDisplaySize()
+            drawFrame(force = true)
+            // Surface 重建（如 setFixedSize）后若仍可见，重新恢复自动切图调度
+            if (visibleNow) {
+                scheduleAutoSwitch()
+            }
+        }
+
+        override fun onSurfaceRedrawNeeded(holder: SurfaceHolder) {
+            super.onSurfaceRedrawNeeded(holder)
+            drawFrame(force = true)
+        }
+
+        override fun onSurfaceDestroyed(holder: SurfaceHolder) {
+            surfaceReady = false
+            stopFrames()
+            super.onSurfaceDestroyed(holder)
+        }
+
+        override fun onVisibilityChanged(visible: Boolean) {
+            visibleNow = visible
+            if (visible) {
+                animating = false
+                shownX = rawX
+                refreshDisplaySize()
+                val now = SystemClock.elapsedRealtime()
+                if (scan != null && !isScanningMain && now - lastScanAt > RESCAN_INTERVAL_MS) {
+                    // 后台静默刷新，不清空当前列表、不重置当前索引
+                    rescan(lock = false, resetList = false)
+                    if (config.lockEnabled && !isScanningLock) {
+                        rescan(lock = true, resetList = false)
+                    }
+                }
+                // 重新可见时若定时已超时，立即切图
+                val interval = config.intervalMs
+                if (interval > 0 && lastSwitchAt > 0 && now - lastSwitchAt >= interval) {
+                    advanceImage()
+                }
+                drawFrame(force = true)
+                scheduleAutoSwitch()
+            } else {
+                stopFrames()
+            }
+        }
+
+        /**
+         * 通过 HOME 键/锁屏判断是否进入锁屏状态。
+         * WallpaperService 在系统锁屏时会先 onVisibilityChanged(false) 再 onVisibilityChanged(true)，
+         * 且锁屏期间 isPreview=false。用 keyguardManager 是最可靠的方式，但 WallpaperService
+         * 拿不到 Activity context；改为在 onVisibilityChanged 时读系统服务。
+         */
+        private fun refreshLockState() {
+            val km = service.getSystemService(android.app.KeyguardManager::class.java)
+            isLockScreen = km?.isKeyguardLocked == true
+        }
+
+        /** 当前生效的缩放方式：锁屏配置了独立项就用锁屏的，否则沿用桌面（需求 2）。 */
+        private fun currentScaleMode(): ScaleMode = config.scaleModeFor(isLockScreen)
+
+        override fun onOffsetsChanged(
+            xOffset: Float,
+            yOffset: Float,
+            xOffsetStep: Float,
+            yOffsetStep: Float,
+            xPixelOffset: Int,
+            yPixelOffset: Int,
+        ) {
+            rawX = xOffset
+            rawY = yOffset
+            xStep = xOffsetStep
+            if (!visibleNow) {
+                animating = false
+                shownX = xOffset
+                return
+            }
+            val pages = WallpaperGeometry.pageCount(xOffsetStep)
+            val jumpInPages = abs(xOffset - shownX) * max(pages - 1, 1)
+            when {
+                // 省电模式下不做平滑插值，直接跳到目标位置（少画几十帧）
+                systemScrolls || animationsSuspended() -> {
+                    animating = false
+                    shownX = xOffset
+                }
+                jumpInPages >= JUMP_THRESHOLD_PAGES && !animating -> {
+                    animFrom = shownX
+                    animTo = xOffset
+                    animStart = SystemClock.uptimeMillis()
+                    animating = true
+                }
+                animating -> animTo = xOffset
+                else -> shownX = xOffset
+            }
+            scheduleFrame()
+        }
+
+        override fun onTouchEvent(event: MotionEvent) {
+            if (!config.doubleTap) return
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    touchDownTime = SystemClock.uptimeMillis()
+                    touchDownX = event.x
+                    touchDownY = event.y
+                    touchMoved = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!touchMoved) {
+                        val dx = event.x - touchDownX
+                        val dy = event.y - touchDownY
+                        if (dx * dx + dy * dy > touchSlopSq) {
+                            touchMoved = true
+                        }
+                    }
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
+                    touchMoved = true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!touchMoved && SystemClock.uptimeMillis() - touchDownTime <= TAP_MAX_DURATION_MS) {
+                        handleTap(touchTap, event.x, event.y)
+                    }
+                }
+            }
+        }
+
+        override fun onCommand(
+            action: String?,
+            x: Int,
+            y: Int,
+            z: Int,
+            extras: android.os.Bundle?,
+            resultRequested: Boolean
+        ): android.os.Bundle? {
+            if (action == WallpaperManager.COMMAND_TAP && config.doubleTap) {
+                handleTap(commandTap, x.toFloat(), y.toFloat())
+            }
+            return super.onCommand(action, x, y, z, extras, resultRequested)
+        }
+
+        private fun handleTap(state: TapState, x: Float, y: Float) {
+            val now = SystemClock.uptimeMillis()
+            // 防止同一双击同时经由 onTouchEvent 与 onCommand 触发两次切图
+            if (now - lastDoubleTapAt < DOUBLE_TAP_COOLDOWN_MS) return
+            val dx = x - state.x
+            val dy = y - state.y
+            val distSq = dx * dx + dy * dy
+            val dt = now - state.time
+            if (state.time > 0L && dt in DOUBLE_TAP_MIN_MS..DOUBLE_TAP_MAX_MS && distSq <= doubleTapSlopSq) {
+                // 双击确认：切到下一张并重置自动切图倒计时
+                lastDoubleTapAt = now
+                touchTap.time = 0L
+                commandTap.time = 0L
+                advanceImage()
+                drawFrame(force = true)
+                scheduleAutoSwitch()
+            } else {
+                state.time = now
+                state.x = x
+                state.y = y
+            }
+        }
+
+        override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
+            val old = config
+            config = WallpaperPrefs.load(prefs)
+            when (key) {
+                WallpaperPrefs.KEY_FOLDER_URI, WallpaperPrefs.KEY_FOLDER_PATH -> {
+                    // 只有主图源路径真正变化才重新扫描主图源
+                    if (old.folderUri != config.folderUri || old.folderPath != config.folderPath) {
+                        rescan(lock = false, resetList = true)
+                    }
+                }
+                WallpaperPrefs.KEY_ORDER -> {
+                    // 排序方式变化才重新扫描
+                    if (old.order != config.order) {
+                        rescan(lock = false, resetList = true)
+                        if (config.lockEnabled) rescan(lock = true, resetList = true)
+                    }
+                }
+                WallpaperPrefs.KEY_RECURSIVE -> {
+                    // 递归开关变化才重新扫描
+                    if (old.recursive != config.recursive) {
+                        rescan(lock = false, resetList = true)
+                        if (config.lockEnabled) rescan(lock = true, resetList = true)
+                    }
+                }
+                WallpaperPrefs.KEY_LOCK_FOLDER_URI, WallpaperPrefs.KEY_LOCK_FOLDER_PATH -> {
+                    if (old.lockFolderUri != config.lockFolderUri || old.lockFolderPath != config.lockFolderPath) {
+                        rescan(lock = true, resetList = true)
+                    }
+                }
+                WallpaperPrefs.KEY_LOCK_ENABLED -> {
+                    if (config.lockEnabled && !old.lockEnabled) rescan(lock = true, resetList = true)
+                }
+                WallpaperPrefs.KEY_SCALE_MODE, WallpaperPrefs.KEY_LOCK_SCALE_MODE,
+                WallpaperPrefs.KEY_EXIF -> invalidateDecoded()
+                WallpaperPrefs.KEY_BACKGROUND ->
+                    if ((old.background == BackgroundMode.BLUR) != (config.background == BackgroundMode.BLUR)) {
+                        invalidateDecoded()
+                    }
+                WallpaperPrefs.KEY_TRANSITION, WallpaperPrefs.KEY_TRANSITION_DURATION -> {
+                    // 过渡模式/时长变化时若当前有未完成过渡则中断它
+                    if (inTransition) {
+                        inTransition = false
+                        transitionOldPic = null
+                    }
+                }
+                // 屏间过渡效果换了：随机序列重新开始，下一帧立刻按新效果重绘
+                WallpaperPrefs.KEY_SCREEN_TRANSITION -> {
+                    randomScreenTransitionIndex = -1
+                    screenScrollInProgress = false
+                    resolvedScreenTransition = config.screenTransition
+                        .takeIf { it != ScreenTransition.RANDOM } ?: ScreenTransition.FOLLOW
+                }
+                WallpaperPrefs.KEY_REFLECTION, WallpaperPrefs.KEY_REFLECTION_HEIGHT,
+                WallpaperPrefs.KEY_REFLECTION_ALPHA -> { /* 下一帧自动重绘 */ }
+                WallpaperPrefs.KEY_SQUARE_FIX -> applySquareSurfaceFix()
+                WallpaperPrefs.KEY_INTERVAL -> {
+                    lastSwitchAt = SystemClock.elapsedRealtime()
+                    scheduleAutoSwitch()
+                }
+                WallpaperPrefs.KEY_DOUBLE_TAP -> {
+                    setTouchEventsEnabled(config.doubleTap)
+                    touchTap.time = 0L
+                    commandTap.time = 0L
+                }
+                // “省电模式下暂停动画”开关本身变化：立即按当前省电状态重算动画降级
+                WallpaperPrefs.KEY_POWER_SAVE -> refreshPowerSaveState()
+                null -> {
+                    rescan(lock = false, resetList = true)
+                    rescan(lock = true, resetList = true)
+                    invalidateDecoded()
+                }
+            }
+            scheduleFrame()
+        }
+
+        // ================= 自动切换 =================
+
+        private fun scheduleAutoSwitch() {
+            mainHandler.removeCallbacksAndMessages(AUTO_SWITCH_TOKEN)
+            val interval = config.intervalMs
+            if (interval <= 0 || !visibleNow) return
+            val elapsed = SystemClock.elapsedRealtime() - lastSwitchAt
+            val delay = (interval - elapsed).coerceAtLeast(0L)
+            mainHandler.postAtTime({
+                if (visibleNow) {
+                    advanceImage()
+                    drawFrame(force = true)
+                    scheduleAutoSwitch()
+                }
+            }, AUTO_SWITCH_TOKEN, SystemClock.uptimeMillis() + delay)
+        }
+
+        private fun currentDisplayIndex(listSize: Int, baseIndex: Int, x: Float): Int {
+            if (listSize <= 0) return 0
+            return if (config.perScreen) {
+                val pages = WallpaperGeometry.pageCount(xStep)
+                var pos = x.coerceIn(0f, 1f) * (pages - 1)
+                if (!config.followScroll) pos = pos.roundToInt().toFloat()
+                val page = pos.roundToInt().coerceIn(0, pages - 1)
+                ((baseIndex + page) % listSize + listSize) % listSize
+            } else {
+                baseIndex.coerceIn(0, listSize - 1)
+            }
+        }
+
+        private fun advanceImage() {
+            refreshLockState()
+            val usingLock = isLockScreen && config.lockEnabled && lockImages.isNotEmpty()
+            val list = if (usingLock) lockImages else images
+            // 总是更新 lastSwitchAt，防止空列表时 scheduleAutoSwitch 以 delay=0 无限触发
+            lastSwitchAt = SystemClock.elapsedRealtime()
+            if (list.isEmpty()) return
+            val x = if (systemScrolls) rawX else shownX
+            // 先捕获当前已解码的旧图，再推进索引
+            val oldBase = if (usingLock) lockIndex else currentIndex
+            val oldDisplayIdx = currentDisplayIndex(list.size, oldBase, x)
+            val oldPic = pictureAt(oldDisplayIdx, list) ?: lastDrawnPic
+            if (usingLock) {
+                lockIndex = if (config.order == SortOrder.RANDOM) {
+                    // 随机模式：从整个列表真随机选取（尽量避开当前这张）
+                    if (list.size == 1) 0 else {
+                        var next: Int
+                        do {
+                            next = random.nextInt(list.size)
+                        } while (next == lockIndex && list.size > 1)
+                        next
+                    }
+                } else {
+                    (lockIndex + 1) % lockImages.size
+                }
+            } else {
+                currentIndex = if (config.order == SortOrder.RANDOM) {
+                    // 随机模式：从整个列表真随机选取（尽量避开当前这张）
+                    if (list.size == 1) 0 else {
+                        var next: Int
+                        do {
+                            next = random.nextInt(list.size)
+                        } while (next == currentIndex && list.size > 1)
+                        next
+                    }
+                } else {
+                    (currentIndex + 1) % images.size
+                }
+            }
+            // 立即触发新图在独立解码线程中预解码
+            val newBase = if (usingLock) lockIndex else currentIndex
+            val newDisplayIdx = currentDisplayIndex(list.size, newBase, x)
+            pictureAt(newDisplayIdx, list)
+            beginTransition(oldPic)
+        }
+
+        /**
+         * 启动切图过渡。旧图引用保存在 [transitionOldPic]（强引用，确保 LruCache 淘汰后过渡期间仍可绘制）；
+         * 过渡结束（或不可见/无过渡）时置 null，位图交还 LruCache 统一管理。
+         */
+        private fun beginTransition(oldPic: DecodedPicture?) {
+            // 上一个过渡未结束就再次切换：立即结束旧过渡
+            if (inTransition) {
+                transitionOldPic = null
+                inTransition = false
+            }
+            val mode = config.transitionMode
+            // 省电模式下的“暂停动画”：过渡直接退化为瞬间切换，不进入渐变帧循环
+            if (mode == TransitionMode.NONE || oldPic == null || !visibleNow || animationsSuspended()) return
+            resolvedTransitionMode = if (mode == TransitionMode.RANDOM) {
+                val pool = listOf(
+                    TransitionMode.FADE, TransitionMode.SLIDE,
+                    TransitionMode.ZOOM, TransitionMode.FLIP,
+                )
+                pool[transitionRandom.nextInt(pool.size)]
+            } else {
+                mode
+            }
+            transitionOldPic = oldPic
+            transitionStart = SystemClock.uptimeMillis()
+            transitionProgress = 0f
+            inTransition = true
+            scheduleFrame()
+        }
+
+        /** 由 render/onFrame 调用：推进过渡进度；结束时释放旧图引用。 */
+        private fun updateTransitionProgress() {
+            if (!inTransition) return
+            val dur = config.transitionDurationMs
+            transitionProgress = if (dur <= 0L) 1f else {
+                ((SystemClock.uptimeMillis() - transitionStart).toFloat() / dur).coerceIn(0f, 1f)
+            }
+            if (transitionProgress >= 1f) {
+                inTransition = false
+                transitionOldPic = null
+                bitmapPaintAlpha.alpha = 255
+            }
+        }
+
+        // ================= 帧调度 =================
+
+        private fun scheduleFrame() {
+            if (frameScheduled || !visibleNow || !surfaceReady) return
+            frameScheduled = true
+            choreographer.postFrameCallback(frameCallback)
+        }
+
+        private fun stopFrames() {
+            if (frameScheduled) choreographer.removeFrameCallback(frameCallback)
+            frameScheduled = false
+            mainHandler.removeCallbacksAndMessages(AUTO_SWITCH_TOKEN)
+            if (animating) {
+                animating = false
+                shownX = animTo
+            }
+        }
+
+        private fun onFrame() {
+            frameScheduled = false
+            // 省电模式：正在跑的滑动动画直接收敛到终点，不再逐帧插值
+            if (animating && animationsSuspended()) {
+                shownX = animTo
+                animating = false
+            }
+            if (animating) {
+                val t = (SystemClock.uptimeMillis() - animStart).toFloat() / JUMP_ANIM_MS
+                if (t >= 1f) {
+                    shownX = animTo
+                    animating = false
+                } else {
+                    val eased = 1f - (1f - t) * (1f - t) * (1f - t)
+                    shownX = animFrom + (animTo - animFrom) * eased
+                    scheduleFrame()
+                }
+            }
+            drawFrame(force = false)
+        }
+
+        // ================= 绘制 =================
+
+        private fun drawFrame(force: Boolean) {
+            if (!surfaceReady || surfaceW <= 0 || surfaceH <= 0) return
+            if (!visibleNow && !force) return
+            val holder = surfaceHolder
+            val canvas = lockCanvas(holder) ?: return
+            try {
+                render(canvas)
+            } finally {
+                try {
+                    holder.unlockCanvasAndPost(canvas)
+                } catch (e: IllegalStateException) {
+                    Log.w(TAG, "unlockCanvasAndPost failed", e)
+                }
+            }
+        }
+
+        private fun lockCanvas(holder: SurfaceHolder): Canvas? {
+            if (useHardwareCanvas) {
+                try {
+                    return holder.lockHardwareCanvas()
+                } catch (_: UnsupportedOperationException) {
+                    useHardwareCanvas = false
+                } catch (_: IllegalStateException) {
+                    return null
+                } catch (_: IllegalArgumentException) {
+                    return null
+                }
+            }
+            return try {
+                holder.lockCanvas()
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun render(canvas: Canvas) {
+            refreshLockState()
+            updateTransitionProgress()
+            systemScrolls = WallpaperGeometry.visibleViewport(
+                surfaceW, surfaceH, displaySize.x, displaySize.y, rawX, rawY, viewport,
+            )
+            ensureDecodeViewport(viewport.width().roundToInt(), viewport.height().roundToInt())
+
+            canvas.drawColor(if (config.background == BackgroundMode.WHITE) Color.WHITE else Color.BLACK)
+
+            // 选择图源：锁屏独立图源开启且有图时使用锁屏列表，否则回退主图源
+            val useList = if (isLockScreen && config.lockEnabled && lockImages.isNotEmpty()) {
+                lockImages
+            } else {
+                images
+            }
+            val activeIndex = if (isLockScreen && config.lockEnabled && lockImages.isNotEmpty()) {
+                lockIndex
+            } else {
+                currentIndex
+            }
+            val activeResult = if (isLockScreen && config.lockEnabled) {
+                lockScan ?: scan
+            } else {
+                scan
+            }
+
+            // 流式扫描期间 scan==null 但 images 可能已有首批，仍需继续绘制
+            val isScanning = if (isLockScreen && config.lockEnabled) isScanningLock else isScanningMain
+            if (useList.isEmpty()) {
+                when {
+                    isScanning -> drawMessage(canvas, service.getString(R.string.wallpaper_hint_scanning))
+                    activeResult == null -> return   // 尚未开始任何扫描
+                    else -> drawMessage(canvas, messageFor(activeResult))
+                }
+                return
+            }
+            val x = if (systemScrolls) rawX else shownX
+            if (inTransition) {
+                val displayIndex = currentDisplayIndex(useList.size, activeIndex, x)
+                drawTransitionFrame(canvas, x, useList, displayIndex)
+                scheduleFrame()   // 过渡期间每帧驱动动画
+            } else {
+                if (config.perScreen) {
+                    drawPerScreen(canvas, x, useList, activeIndex)
+                } else {
+                    drawPanorama(canvas, x, useList, activeIndex)
+                }
+            }
+        }
+
+        private fun drawPanorama(canvas: Canvas, x: Float, list: List<ImageRef>, index: Int) {
+            val idx = index.coerceIn(0, list.lastIndex)
+            val decoded = pictureAt(idx, list)
+            if (decoded != null) {
+                lastDrawnPic = decoded
+            }
+            val pic = decoded ?: lastDrawnPic ?: return
+            val pan = if (config.followScroll) x else 0.5f
+            drawPicture(canvas, pic, viewport, viewport, pan)
+            drawReflection(canvas, pic, viewport, viewport, pan)
+        }
+
+        /**
+         * 每屏一张图（perScreen）的绘制：先按桌面偏移确定“这一屏自己的位置”，再套一层屏间过渡。
+         *
+         * 过渡参数对齐原版 MultiPictureLiveWallpaper 的 `getTransitionEffect()`：原版在 GL 单位里
+         * 以屏幕中心为原点、屏宽 = 2*wratio、屏高 = 2，换算到像素后正好是
+         * 「一个屏宽 = viewport.width()，一个屏高 = viewport.height()」，于是：
+         *   - `translate(dx * 2 * wratio)` → `dx * vw`（1:1 跟手，即原版 slide）；
+         *   - `translate(dx * wratio)`     → `dx * vw / 2`（半速视差，即原版 zoom_inout）；
+         *   - `scale(fact)`                → 以屏中心为基准缩放。
+         * 位置换算与缩放都在 [prepareScreenEffect] 里完成，这里只做绘制。
+         */
+        private fun drawPerScreen(canvas: Canvas, x: Float, list: List<ImageRef>, baseIndex: Int) {
+            val pages = WallpaperGeometry.pageCount(xStep)
+            val n = list.size
+            var pos = x.coerceIn(0f, 1f) * (pages - 1)
+            if (!config.followScroll) pos = pos.roundToInt().toFloat()
+            val vw = viewport.width()
+            val vh = viewport.height()
+            if (vw <= 0f || vh <= 0f) return
+            val transition = resolveScreenTransition(pos, vw)
+            val current = pos.roundToInt().coerceIn(0, pages - 1)
+            val first = floor(pos).toInt().coerceIn(0, pages - 1)
+            val last = min(first + 1, pages - 1)
+            for (i in first..last) {
+                // 不可见的屏（交叉淡入的远端、缩放归零等）直接跳过，省一次绘制
+                if (!prepareScreenEffect(transition, i - pos, 0f, vw, vh)) continue
+                val idx = ((baseIndex + i) % n + n) % n
+                val pic = pictureAt(idx, list) ?: continue
+                if (i == current) {
+                    lastDrawnPic = pic
+                }
+                drawScreenPage(canvas, pic)
+            }
+            // 预取相邻页，避免真正滑过去时才开始解码
+            for (i in (first - 1)..(last + 1)) {
+                if (i in 0 until pages) {
+                    val idx = ((baseIndex + i) % n + n) % n
+                    pictureAt(idx, list)
+                }
+            }
+        }
+
+        /**
+         * 决定本次翻页使用哪种屏间过渡。
+         *
+         * - 固定效果：直接用配置值；
+         * - 随机（对齐原版 random）：只在「开始一次新翻页」时换效果——原版用 `is_in_transition`
+         *   的上升沿 + `TRANSITION_RANDOM_TIMEOUT` 判定，否则一次滑动途中效果会中途跳变；
+         * - 省电模式（开关打开且系统处于省电）或关闭了跟随滚动：退化成跟手滑动，不做额外合成。
+         */
+        private fun resolveScreenTransition(pos: Float, vw: Float): ScreenTransition {
+            if (animationsSuspended() || !config.followScroll) {
+                screenScrollInProgress = false
+                return ScreenTransition.FOLLOW
+            }
+            val configured = config.screenTransition
+            if (configured != ScreenTransition.RANDOM) {
+                screenScrollInProgress = false
+                return configured
+            }
+            // 离开整数屏位超过 1px 即视为“正在两屏之间滑动”
+            val scrolling = abs(pos - pos.roundToInt()) * vw >= 1f
+            if (scrolling && !screenScrollInProgress) {
+                if (randomScreenTransitionIndex + 1 >= randomScreenTransitions.size) {
+                    randomScreenTransitions.shuffle(random)
+                    randomScreenTransitionIndex = -1
+                }
+                randomScreenTransitionIndex++
+                resolvedScreenTransition = randomScreenTransitions[randomScreenTransitionIndex]
+            }
+            screenScrollInProgress = scrolling
+            return resolvedScreenTransition
+        }
+
+        /**
+         * 计算一屏在当前偏移下的过渡参数，写进 [screenTranslateX] 等字段（不分配对象）。
+         *
+         * @param dx 这一屏相对“当前位置”的屏数：正数表示在右侧，0 = 正好在眼前。
+         * @param dy 纵向屏数（本项目只有一排桌面，恒为 0，保留以获得与原版一致的公式）。
+         * @return false 表示这一屏完全不可见，调用方直接跳过。
+         */
+        private fun prepareScreenEffect(
+            kind: ScreenTransition,
+            dx: Float,
+            dy: Float,
+            vw: Float,
+            vh: Float,
+        ): Boolean {
+            screenTranslateX = 0f
+            screenTranslateY = 0f
+            screenScale = 1f
+            screenAlpha = 1f
+            screenHasClip = false
+            val ax = abs(dx)
+            val ay = abs(dy)
+            // 屏位差 ≥ 1 屏时这一屏完全在视口之外（跟手平移出去 / 卡片移出去 / 淡到 0），先统一剔除
+            if (ax >= 1f || ay >= 1f) return false
+            when (kind) {
+                // 原版 slide：translate(dx * 2 * wratio, -dy * 2) → 像素 (dx * vw, -dy * vh)
+                ScreenTransition.FOLLOW -> {
+                    screenTranslateX = dx * vw
+                    screenTranslateY = -dy * vh
+                }
+                // 原版 crossfade：alpha *= (1 - |dx|) * (1 - |dy|)，位置不动
+                ScreenTransition.CROSSFADE -> {
+                    if (ax >= 1f || ay >= 1f) return false
+                    screenAlpha = (1f - ax) * (1f - ay)
+                }
+                // 原版 fade_inout：alpha *= 1 - max(|dx|,|dy|) * 2，位置不动
+                ScreenTransition.FADE_INOUT -> {
+                    if (ax >= 0.5f || ay >= 0.5f) return false
+                    screenAlpha = 1f - max(ax, ay) * 2f
+                }
+                // 原版 zoom_inout：半速平移 + fact = 1 - max(|dx|,|dy|) 缩放
+                ScreenTransition.ZOOM_INOUT -> {
+                    val fact = 1f - max(ax, ay)
+                    if (fact <= 0f) return false
+                    screenTranslateX = dx * vw * 0.5f
+                    screenTranslateY = -dy * vh * 0.5f
+                    screenScale = fact
+                }
+                // 原版 zoom_slide：跟手平移 + fact = 1 - (1 - min(1, max*1.25))^2 缩放 + 尾部淡出
+                ScreenTransition.ZOOM_SLIDE -> {
+                    val dxy = ax + ay
+                    val dr = abs(dx - dx.roundToInt()) + abs(dy - dy.roundToInt())
+                    val raw = 1f - min(1f, max(ax, ay) * 1.25f)
+                    screenTranslateX = dx * vw
+                    screenTranslateY = -dy * vh
+                    screenScale = 1f - raw * raw
+                    screenAlpha = if (dxy < 0.5f) 1f else min(1f, dr * 8f)
+                }
+                // 原版 wipe：位置不动，只按 dx/dy 露出一条向屏中心收放的矩形
+                ScreenTransition.WIPE -> {
+                    if (ax >= 1f || ay >= 1f) return false
+                    screenClipRect.set(
+                        viewport.left + max(dx, 0f) * vw,
+                        viewport.top + min(dy, 0f) * vh,
+                        viewport.left + (min(dx, 0f) + 1f) * vw,
+                        viewport.top + (1f + min(dy, 0f)) * vh,
+                    )
+                    screenHasClip = true
+                }
+                // 原版 card：只让右侧/下方那一屏跟着走，旧的一屏留在原位
+                ScreenTransition.CARD -> {
+                    if (dx <= -1f || dy <= -1f) return false
+                    screenTranslateX = max(dx, 0f) * vw
+                    screenTranslateY = -max(dy, 0f) * vh
+                }
+                // 已在上一步解析成具体效果，不会走到这里；保守按跟手处理
+                ScreenTransition.RANDOM -> {
+                    screenTranslateX = dx * vw
+                    screenTranslateY = -dy * vh
+                }
+            }
+            return screenAlpha > 0.002f
+        }
+
+        /**
+         * 按 [prepareScreenEffect] 算好的参数画一屏：位移 → 缩放 → 裁剪 → 整层透明度。
+         *
+         * 图片与倒影在**同一个变换空间**里绘制，倒影才会跟着这一屏一起平移/缩放；
+         * 透明度只在真正需要（淡入淡出类效果）时才开离屏层，跟手滑动时零额外开销。
+         */
+        private fun drawScreenPage(canvas: Canvas, pic: DecodedPicture) {
+            val save = if (screenAlpha < 0.999f) {
+                canvas.saveLayerAlpha(
+                    viewport.left,
+                    viewport.top,
+                    viewport.right,
+                    viewport.bottom,
+                    (screenAlpha.coerceIn(0f, 1f) * 255f).roundToInt(),
+                )
+            } else {
+                canvas.save()
+            }
+            if (screenTranslateX != 0f || screenTranslateY != 0f) {
+                canvas.translate(screenTranslateX, screenTranslateY)
+            }
+            if (screenScale != 1f) {
+                canvas.scale(screenScale, screenScale, viewport.centerX(), viewport.centerY())
+            }
+            if (screenHasClip) {
+                canvas.clipRect(screenClipRect)
+            }
+            drawPicture(canvas, pic, viewport, viewport, 0.5f)
+            drawReflection(canvas, pic, viewport, viewport, 0.5f)
+            canvas.restoreToCount(save)
+        }
+
+        /**
+         * 过渡帧绘制。[transitionOldPic] 是旧图（强引用），当前 index 对应新图。
+         * 支持 FADE / SLIDE / ZOOM / FLIP（简化为缩放交叉淡入淡出）四种效果。
+         */
+        private fun drawTransitionFrame(canvas: Canvas, x: Float, list: List<ImageRef>, index: Int) {
+            val idx = index.coerceIn(0, list.lastIndex)
+            val ref = list.getOrNull(idx)
+            val oldPic = transitionOldPic
+            val newPic = pictureAt(idx, list)
+            val pan = if (config.followScroll) x else 0.5f
+            // 新图仍在解码中：先保持旧图显示并延迟过渡起点，解码完成后再平滑过渡
+            if (newPic == null && ref != null && ref.key !in failed) {
+                transitionStart = SystemClock.uptimeMillis()
+                transitionProgress = 0f
+                if (oldPic != null) {
+                    drawPicture(canvas, oldPic, viewport, viewport, pan)
+                    drawReflection(canvas, oldPic, viewport, viewport, pan)
+                }
+                return
+            }
+            if (newPic != null) {
+                lastDrawnPic = newPic
+            }
+            val p = transitionProgress  // 0..1，三次缓出
+            val t = p * p * (3f - 2f * p)   // smoothstep
+
+            when (resolvedTransitionMode) {
+                TransitionMode.FADE -> {
+                    // 旧图淡出，新图淡入
+                    if (oldPic != null) {
+                        bitmapPaintAlpha.alpha = ((1f - t) * 255f).toInt().coerceIn(0, 255)
+                        drawPictureWithPaint(canvas, oldPic, viewport, viewport, pan, bitmapPaintAlpha)
+                    }
+                    if (newPic != null) {
+                        bitmapPaintAlpha.alpha = (t * 255f).toInt().coerceIn(0, 255)
+                        drawPictureWithPaint(canvas, newPic, viewport, viewport, pan, bitmapPaintAlpha)
+                        if (t >= 1f) drawReflection(canvas, newPic, viewport, viewport, pan)
+                    }
+                }
+                TransitionMode.SLIDE -> {
+                    // 旧图向左滑出，新图从右滑入
+                    val vw = viewport.width()
+                    val oldOffset = -t * vw
+                    val newOffset = (1f - t) * vw
+                    if (oldPic != null) {
+                        pageRect.set(viewport); pageRect.offset(oldOffset, 0f)
+                        clipRect.set(viewport)
+                        canvas.save(); canvas.clipRect(viewport)
+                        drawPicture(canvas, oldPic, pageRect, clipRect, pan)
+                        canvas.restore()
+                    }
+                    if (newPic != null) {
+                        pageRect.set(viewport); pageRect.offset(newOffset, 0f)
+                        clipRect.set(viewport)
+                        canvas.save(); canvas.clipRect(viewport)
+                        drawPicture(canvas, newPic, pageRect, clipRect, pan)
+                        canvas.restore()
+                        if (t >= 1f) drawReflection(canvas, newPic, viewport, viewport, pan)
+                    }
+                }
+                TransitionMode.ZOOM -> {
+                    // 旧图缩小淡出（scale 1→0.85），新图放大淡入（scale 1.15→1）
+                    if (oldPic != null) {
+                        val scale = 1f - t * 0.15f
+                        bitmapPaintAlpha.alpha = ((1f - t) * 255f).toInt().coerceIn(0, 255)
+                        canvas.save()
+                        canvas.scale(scale, scale, viewport.centerX(), viewport.centerY())
+                        drawPictureWithPaint(canvas, oldPic, viewport, viewport, pan, bitmapPaintAlpha)
+                        canvas.restore()
+                    }
+                    if (newPic != null) {
+                        val scale = 1.15f - t * 0.15f
+                        bitmapPaintAlpha.alpha = (t * 255f).toInt().coerceIn(0, 255)
+                        canvas.save()
+                        canvas.scale(scale, scale, viewport.centerX(), viewport.centerY())
+                        drawPictureWithPaint(canvas, newPic, viewport, viewport, pan, bitmapPaintAlpha)
+                        canvas.restore()
+                        if (t >= 1f) drawReflection(canvas, newPic, viewport, viewport, pan)
+                    }
+                }
+                TransitionMode.FLIP -> {
+                    // 简化翻转：前半段旧图缩窄（scaleX 1→0），后半段新图展开（scaleX 0→1）
+                    if (t < 0.5f) {
+                        val scaleX = 1f - t * 2f
+                        if (oldPic != null) {
+                            canvas.save()
+                            canvas.scale(scaleX, 1f, viewport.centerX(), viewport.centerY())
+                            drawPicture(canvas, oldPic, viewport, viewport, pan)
+                            canvas.restore()
+                        }
+                    } else {
+                        val scaleX = (t - 0.5f) * 2f
+                        if (newPic != null) {
+                            canvas.save()
+                            canvas.scale(scaleX, 1f, viewport.centerX(), viewport.centerY())
+                            drawPicture(canvas, newPic, viewport, viewport, pan)
+                            canvas.restore()
+                            if (t >= 1f) drawReflection(canvas, newPic, viewport, viewport, pan)
+                        }
+                    }
+                }
+                else -> {
+                    // NONE / fallback：直接绘制新图
+                    if (newPic != null) {
+                        drawPicture(canvas, newPic, viewport, viewport, pan)
+                        drawReflection(canvas, newPic, viewport, viewport, pan)
+                    }
+                }
+            }
+        }
+
+        /**
+         * 上下镜像倒影：以图片**真实的顶边 / 底边**为镜面，把贴边的那一段分别向上、向下翻转
+         * [WallpaperConfig.reflectionHeightRatio] 比例的高度，再各叠一条 [PorterDuff.Mode.DST_IN]
+         * 渐变遮罩，让倒影自然溶进留白/背景，接缝处不留硬边。
+         *
+         * 参考旧项目 MultiPictureRenderer 的镜像矩阵思路（setScale(1f, -1f) 垂直翻转），
+         * 但旧实现绕“屏幕中线”翻转、只有底部、且没有渐变；这里：
+         * - 底部倒影镜面 = 图片底边（`dy + ch`）；
+         * - 顶部倒影镜面 = 图片顶边（`dy`），与底部完全对称（同样的高度比例、浓度、pan、裁剪）。
+         *
+         * 渐变一律铺满**裁剪后的可见带**：镜面端最浓，可见带另一端严格 alpha 0，
+         * 所以倒影既不会在“倒影高度末端”截断，也不会在裁剪边界（留白/屏幕底边）留横线。
+         *
+         * 所有 Matrix / Paint / Shader 都复用字段，Shader 只在镜面位置变化时重建，
+         * 因此每帧不会新分配 Bitmap 或大对象。
+         */
+        private fun drawReflection(
+            canvas: Canvas,
+            pic: DecodedPicture,
+            page: RectF,
+            clip: RectF = page,
+            pan: Float = 0.5f,
+        ) {
+            if (!config.showReflection) return
+            val ratio = config.reflectionHeightRatio
+            if (ratio <= 0f) return
+            val pw = page.width()
+            val ph = page.height()
+            if (pw <= 0f || ph <= 0f) return
+
+            val ow = pic.orientedWidth.toFloat()
+            val oh = pic.orientedHeight.toFloat()
+            val s = WallpaperGeometry.scaleFor(currentScaleMode(), ow, oh, pw, ph)
+            val cw = ow * s
+            val ch = oh * s
+            if (cw <= 0f || ch <= 0f) return
+
+            // pan 只影响水平位置；镜面 Y 由图片的真实上下边缘决定
+            val panClamped = pan.coerceIn(0f, 1f)
+            val dx = if (cw > pw) page.left - (cw - pw) * panClamped else page.left + (pw - cw) / 2f
+            val dy = page.top + (ph - ch) / 2f
+
+            val left = maxOf(clip.left, page.left)
+            val right = minOf(clip.right, page.right)
+            val clipTop = maxOf(clip.top, page.top)
+            val clipBottom = minOf(clip.bottom, page.bottom)
+            if (left >= right || clipTop >= clipBottom) return
+
+            val refH = ch * ratio
+            // 底部倒影：镜面向下（图片下方没有留白时会被裁剪掉，等价于不画）
+            drawMirrorBand(
+                canvas = canvas,
+                pic = pic,
+                scale = s,
+                dx = dx,
+                dy = dy,
+                axisY = dy + ch,
+                refH = refH,
+                left = left,
+                right = right,
+                clipTop = clipTop,
+                clipBottom = clipBottom,
+                gradient = reflectionBottomGradient,
+                downwards = true,
+            )
+            // 顶部倒影：镜面向上，与底部完全对称
+            drawMirrorBand(
+                canvas = canvas,
+                pic = pic,
+                scale = s,
+                dx = dx,
+                dy = dy,
+                axisY = dy,
+                refH = refH,
+                left = left,
+                right = right,
+                clipTop = clipTop,
+                clipBottom = clipBottom,
+                gradient = reflectionTopGradient,
+                downwards = false,
+            )
+        }
+
+        /**
+         * 画一条倒影带（[downwards] = true 主图下方，false 主图上方）。
+         *
+         * 带的两端先与可见裁剪区求交，渐变严格铺在求交后的 [layerTop]..[layerBottom] 上，
+         * 保证 alpha 在可见带末端正好归零 —— 这是“底部倒影最底下一条线”的根因修复。
+         */
+        private fun drawMirrorBand(
+            canvas: Canvas,
+            pic: DecodedPicture,
+            scale: Float,
+            dx: Float,
+            dy: Float,
+            axisY: Float,
+            refH: Float,
+            left: Float,
+            right: Float,
+            clipTop: Float,
+            clipBottom: Float,
+            gradient: MirrorGradient,
+            downwards: Boolean,
+        ) {
+            val bandTop = if (downwards) axisY else axisY - refH
+            val bandBottom = if (downwards) axisY + refH else axisY
+
+            // 取整策略：镜面端向外取整（和主图严丝合缝，不留亚像素缝），羽化端向内取整；
+            // 然后在羽化端外再扩 [MIRROR_EDGE_PAD] 像素 —— 那一段渐变早已 CLAMP 到 alpha 0，
+            // 于是 saveLayer 的裁剪边永远落在“完全透明”的区域里，任何取整/合成缝隙都不可见。
+            val top = if (downwards) {
+                floor(maxOf(bandTop, clipTop)).toInt()
+            } else {
+                ceil(maxOf(bandTop, clipTop)).toInt()
+            }
+            val bottom = if (downwards) {
+                floor(minOf(bandBottom, clipBottom)).toInt()
+            } else {
+                ceil(minOf(bandBottom, clipBottom)).toInt()
+            }
+            if (bottom - top < 1) return
+
+            val iLeft = floor(left).toInt()
+            val iRight = ceil(right).toInt()
+            val layerTop = if (downwards) top else top - MIRROR_EDGE_PAD
+            val layerBottom = if (downwards) bottom + MIRROR_EDGE_PAD else bottom
+            if (iLeft >= iRight || layerTop >= layerBottom) return
+
+            // 独立 layer：DST_IN 只作用在 layer 内的倒影像素上，不影响 layer 之外的画面
+            canvas.saveLayer(
+                iLeft.toFloat(), layerTop.toFloat(), iRight.toFloat(), layerBottom.toFloat(), null,
+            )
+
+            matrix2.reset()
+            WallpaperGeometry.setOrientation(matrix2, pic.orientation, pic.bitmap.width, pic.bitmap.height)
+            matrix2.postScale(scale, scale)
+            matrix2.postTranslate(dx, dy)
+            // 绕镜面 axisY 垂直翻转：图片贴边的那一段被映射到镜像带内
+            matrix2.postScale(1f, -1f, 0f, axisY)
+            reflectPaint.alpha = 255
+            canvas.drawBitmap(pic.bitmap, matrix2, reflectPaint)
+
+            // 渐变严格铺在“镜面端 → 羽化端”上：镜面端最浓，羽化端（含外扩的 pad）恒为 0
+            applyMirrorGradient(gradient, top.toFloat(), bottom.toFloat(), downwards)
+            // 遮罩覆盖整层并再外扩 1px：层内不存在任何未被遮罩的像素，
+            // 也就不会出现“末端残留一整行全不透明镜像像素”的横线
+            canvas.drawRect(
+                iLeft - 1f, layerTop - 1f, iRight + 1f, layerBottom + 1f,
+                gradient.paint,
+            )
+            canvas.restore()
+        }
+
+        /**
+         * 只在“渐变两端 Y / 浓度 / 方向”变化时重建 Shader（同一张图连续多帧直接复用）。
+         *
+         * 浓度曲线用 5 个停靠点逼近 smoothstep：镜面端 100%，向羽化端快速收敛，
+         * 末档严格 alpha 0。旧实现只有首末两个停靠点，线性收尾时最后一像素仍有
+         * `maxA / refH` 的残留 alpha；一旦该端刚好是裁剪边界，就会被放大成一条横线。
+         */
+        private fun applyMirrorGradient(
+            gradient: MirrorGradient,
+            gradTop: Float,
+            gradBottom: Float,
+            downwards: Boolean,
+        ) {
+            if (gradBottom <= gradTop) return
+            val maxA = (config.reflectionMaxAlpha.coerceIn(0f, 1f) * 255f).toInt()
+            if (gradient.gradTop == gradTop &&
+                gradient.gradBottom == gradBottom &&
+                gradient.maxAlpha == maxA &&
+                gradient.downwards == downwards
+            ) {
+                return
+            }
+            gradient.gradTop = gradTop
+            gradient.gradBottom = gradBottom
+            gradient.maxAlpha = maxA
+            gradient.downwards = downwards
+
+            // 距离镜面越远 alpha 越低；顶部倒影方向相反，直接用镜像后的曲线采样
+            val fractions = if (downwards) MIRROR_FRACTIONS_DOWN else MIRROR_FRACTIONS_UP
+            var colors = gradient.colors
+            if (colors.size != MIRROR_STOP_POSITIONS.size) {
+                colors = IntArray(MIRROR_STOP_POSITIONS.size)
+                gradient.colors = colors
+            }
+            for (i in colors.indices) {
+                colors[i] = Color.argb((maxA * fractions[i]).toInt(), 0, 0, 0)
+            }
+            gradient.paint.shader = LinearGradient(
+                0f, gradTop, 0f, gradBottom,
+                colors,
+                MIRROR_STOP_POSITIONS,
+                Shader.TileMode.CLAMP,
+            )
+        }
+
+        /**
+         * 与 [drawPicture] 相同，但使用调用方提供的 [paint]（用于控制透明度/混合）。
+         */
+        private fun drawPictureWithPaint(
+            canvas: Canvas,
+            pic: DecodedPicture,
+            page: RectF,
+            clip: RectF,
+            pan: Float,
+            paint: Paint,
+        ) {
+            val ow = pic.orientedWidth.toFloat()
+            val oh = pic.orientedHeight.toFloat()
+            val pw = page.width()
+            val ph = page.height()
+            val s = WallpaperGeometry.scaleFor(currentScaleMode(), ow, oh, pw, ph)
+            val cw = ow * s
+            val ch = oh * s
+            val dx = if (cw > pw) page.left - (cw - pw) * pan.coerceIn(0f, 1f) else page.left + (pw - cw) / 2f
+            val dy = page.top + (ph - ch) / 2f
+
+            canvas.save()
+            canvas.clipRect(clip)
+            val letterboxed = cw < pw - 0.5f || ch < ph - 0.5f
+            val blurred = pic.blurBackground
+            if (letterboxed && config.background == BackgroundMode.BLUR && blurred != null) {
+                drawBlurBackground(canvas, blurred, pic.orientation, page)
+            }
+            WallpaperGeometry.setOrientation(matrix, pic.orientation, pic.bitmap.width, pic.bitmap.height)
+            matrix.postScale(s, s)
+            matrix.postTranslate(dx, dy)
+            canvas.drawBitmap(pic.bitmap, matrix, paint)
+            canvas.restore()
+        }
+
+        private fun drawPicture(canvas: Canvas, pic: DecodedPicture, page: RectF, clip: RectF, pan: Float) {
+            val ow = pic.orientedWidth.toFloat()
+            val oh = pic.orientedHeight.toFloat()
+            val pw = page.width()
+            val ph = page.height()
+            val s = WallpaperGeometry.scaleFor(currentScaleMode(), ow, oh, pw, ph)
+            val cw = ow * s
+            val ch = oh * s
+            val dx = if (cw > pw) page.left - (cw - pw) * pan.coerceIn(0f, 1f) else page.left + (pw - cw) / 2f
+            val dy = page.top + (ph - ch) / 2f
+
+            canvas.save()
+            canvas.clipRect(clip)
+            val letterboxed = cw < pw - 0.5f || ch < ph - 0.5f
+            val blurred = pic.blurBackground
+            if (letterboxed && config.background == BackgroundMode.BLUR && blurred != null) {
+                drawBlurBackground(canvas, blurred, pic.orientation, page)
+            }
+            WallpaperGeometry.setOrientation(matrix, pic.orientation, pic.bitmap.width, pic.bitmap.height)
+            matrix.postScale(s, s)
+            matrix.postTranslate(dx, dy)
+            canvas.drawBitmap(pic.bitmap, matrix, bitmapPaint)
+            canvas.restore()
+        }
+
+        /**
+         * 留白背景（[BackgroundMode.BLUR]）：把解码阶段已经做过**真高斯模糊**的长边 320px 底图
+         * 按 CENTER_CROP 铺满整个页面，再压一层轻微暗色保证前景可读。
+         *
+         * 这里只做一次矩阵变换 + 一次 drawBitmap，模糊本身在 [BitmapLoader]/[ImageBlur] 里算好并
+         * 随 [DecodedPicture] 缓存，所以 onDraw 不会重复计算，也不会有马赛克方块。
+         */
+        private fun drawBlurBackground(
+            canvas: Canvas,
+            blurred: android.graphics.Bitmap,
+            orientation: Int,
+            page: RectF,
+        ) {
+            val swapped = WallpaperGeometry.swapsDimensions(orientation)
+            val tw = (if (swapped) blurred.height else blurred.width).toFloat()
+            val th = (if (swapped) blurred.width else blurred.height).toFloat()
+            if (tw <= 0f || th <= 0f) return
+            val s = WallpaperGeometry.scaleFor(ScaleMode.CENTER_CROP, tw, th, page.width(), page.height())
+            WallpaperGeometry.setOrientation(matrix, orientation, blurred.width, blurred.height)
+            matrix.postScale(s, s)
+            matrix.postTranslate(
+                page.left + (page.width() - tw * s) / 2f,
+                page.top + (page.height() - th * s) / 2f,
+            )
+            canvas.drawBitmap(blurred, matrix, blurPaint)
+            canvas.drawRect(page, dimPaint)
+        }
+
+        private fun drawMessage(canvas: Canvas, hint: String) {
+            val v = viewport
+            messageBgPaint.shader = LinearGradient(
+                v.left, v.top, v.right, v.bottom,
+                0xFF3482FF.toInt(), 0xFF7A5CFF.toInt(),
+                Shader.TileMode.CLAMP,
+            )
+            canvas.drawRect(v, messageBgPaint)
+            val base = min(v.width(), v.height())
+            titlePaint.textSize = base * 0.075f
+            hintPaint.textSize = base * 0.04f
+            val cx = v.centerX()
+            val cy = v.centerY()
+            canvas.drawText(service.getString(R.string.wallpaper_placeholder_title), cx, cy, titlePaint)
+            canvas.drawText(hint, cx, cy + titlePaint.textSize * 1.4f, hintPaint)
+        }
+
+        private fun messageFor(result: ScanResult): String = service.getString(
+            when (result) {
+                ScanResult.NotConfigured -> R.string.wallpaper_placeholder_hint
+                ScanResult.Unreadable -> R.string.wallpaper_hint_unreadable
+                else -> R.string.wallpaper_hint_empty
+            },
+        )
+
+        // ================= 扫描与解码 =================
+
+        /**
+         * 流式扫描（运行在独立 scanThread，不阻塞 decodeThread）。
+         *
+         * - [resetList] == true（首次扫描或目录/排序/递归变更）：清空旧列表并边扫边交付首批；
+         * - [resetList] == false（周期静默刷新）：保留当前列表与索引正常显示/切换，
+         *   扫描排序完成后原子替换并按 currentKey 重映射索引，避免切回固定首图。
+         */
+        private fun rescan(lock: Boolean, resetList: Boolean = true) {
+            if (lock) {
+                val gen = ++lockScanGen
+                val cfg = config
+                if (!cfg.lockEnabled) return
+                val streamToList = resetList || lockImages.isEmpty()
+                isScanningLock = true
+                if (streamToList) {
+                    lockImages.clear()
+                    lockScan = null
+                }
+                scanHandler.post {
+                    val result = try {
+                        FolderScanner.scanStreaming(
+                            context = service,
+                            folderUri = cfg.lockFolderUri,
+                            folderPath = cfg.lockFolderPath,
+                            order = cfg.order,
+                            seed = shuffleSeed + 1L,
+                            recursive = cfg.recursive,
+                            isCancelled = { gen != lockScanGen },
+                            onBatch = { batch ->
+                                if (!streamToList) return@scanStreaming
+                                mainHandler.post {
+                                    if (gen != lockScanGen) return@post
+                                    lockImages.addAll(batch)
+                                    if (lockImages.size == batch.size) {
+                                        // 首批：重置索引并立即绘制
+                                        lockIndex = 0
+                                    }
+                                    scheduleFrame()
+                                }
+                            },
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "lock scan failed", e)
+                        ScanResult.Unreadable
+                    }
+                    mainHandler.post {
+                        if (gen != lockScanGen) return@post
+                        isScanningLock = false
+                        lockScan = result
+                        // 排序完成后以完整有序列表替换，按 key 重映射索引
+                        val sorted = (result as? ScanResult.Success)?.images
+                        if (sorted != null) {
+                            val currentKey = lockImages.getOrNull(lockIndex)?.key
+                            lockImages.clear()
+                            lockImages.addAll(sorted)
+                            lockIndex = if (currentKey != null) {
+                                sorted.indexOfFirst { it.key == currentKey }.takeIf { it >= 0 } ?: 0
+                            } else 0
+                        } else {
+                            lockImages.clear()
+                            lockIndex = 0
+                        }
+                        scheduleFrame()
+                    }
+                }
+            } else {
+                val gen = ++scanGen
+                val cfg = config
+                val streamToList = resetList || images.isEmpty()
+                isScanningMain = true
+                if (streamToList) {
+                    images.clear()
+                    scan = null
+                }
+                scanHandler.post {
+                    val result = try {
+                        FolderScanner.scanStreaming(
+                            context = service,
+                            folderUri = cfg.folderUri,
+                            folderPath = cfg.folderPath,
+                            order = cfg.order,
+                            seed = shuffleSeed,
+                            recursive = cfg.recursive,
+                            isCancelled = { gen != scanGen },
+                            onBatch = { batch ->
+                                if (!streamToList) return@scanStreaming
+                                mainHandler.post {
+                                    if (gen != scanGen) return@post
+                                    images.addAll(batch)
+                                    if (images.size == batch.size) {
+                                        // 首批：重置索引并立即绘制
+                                        currentIndex = 0
+                                    }
+                                    scheduleFrame()
+                                }
+                            },
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "scan failed", e)
+                        ScanResult.Unreadable
+                    }
+                    mainHandler.post {
+                        if (gen != scanGen) return@post
+                        isScanningMain = false
+                        scan = result
+                        // 与 onVisibilityChanged 统一使用 elapsedRealtime 时钟基准
+                        lastScanAt = SystemClock.elapsedRealtime()
+                        // 排序完成后以完整有序列表替换，按 key 重映射索引
+                        val sorted = (result as? ScanResult.Success)?.images
+                        if (sorted != null) {
+                            val currentKey = images.getOrNull(currentIndex)?.key
+                            images.clear()
+                            images.addAll(sorted)
+                            currentIndex = if (currentKey != null) {
+                                sorted.indexOfFirst { it.key == currentKey }.takeIf { it >= 0 } ?: 0
+                            } else 0
+                        } else {
+                            images.clear()
+                            currentIndex = 0
+                        }
+                        scheduleFrame()
+                    }
+                }
+            }
+        }
+
+        private fun ensureDecodeViewport(vw: Int, vh: Int) {
+            if (vw == decodeViewW && vh == decodeViewH) return
+            decodeViewW = vw
+            decodeViewH = vh
+            invalidateDecoded()
+        }
+
+        private fun invalidateDecoded() {
+            decodeGen++
+            cache.evictAll()
+            pending.clear()
+            failed.clear()
+            lastDrawnPic = null
+        }
+
+        private fun pictureAt(index: Int, list: List<ImageRef>): DecodedPicture? {
+            val ref = list.getOrNull(index) ?: return null
+            cache.get(ref.key)?.let { return it }
+            requestDecode(ref)
+            return null
+        }
+
+        private fun requestDecode(ref: ImageRef) {
+            if (decodeViewW <= 0 || decodeViewH <= 0) return
+            if (ref.key in failed || !pending.add(ref.key)) return
+            val gen = decodeGen
+            val vw = decodeViewW
+            val vh = decodeViewH
+            val mode = currentScaleMode()
+            val exif = config.respectExif
+            val blur = config.background == BackgroundMode.BLUR
+            decodeHandler.post {
+                if (gen != decodeGen) return@post
+                val pic = try {
+                    BitmapLoader.decode(service, ref, vw, vh, mode, exif, blur)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "decode failed: ${ref.name}", t)
+                    null
+                }
+                mainHandler.post {
+                    if (gen != decodeGen) return@post
+                    pending.remove(ref.key)
+                    if (pic != null) {
+                        cache.put(ref.key, pic)
+                        scheduleFrame()
+                    } else {
+                        failed.add(ref.key)
+                        scheduleFrame()
+                    }
+                }
+            }
+        }
+
+        // ================= Surface 尺寸辅助 =================
+
+        @Suppress("DEPRECATION")
+        private fun refreshDisplaySize() {
+            val dm = service.getSystemService(DisplayManager::class.java) ?: return
+            dm.getDisplay(Display.DEFAULT_DISPLAY)?.getRealSize(displaySize)
+        }
+
+        private fun applySquareSurfaceFix() {
+            if (isPreview) return
+            if (config.squareSurfaceFix) {
+                val size = max(displaySize.x, displaySize.y)
+                if (size <= 0 || !allowFixedSize()) return
+                try {
+                    surfaceHolder.setFixedSize(size, size)
+                    squareFixApplied = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "setFixedSize failed", e)
+                }
+            } else if (squareFixApplied) {
+                try {
+                    surfaceHolder.setSizeFromLayout()
+                } catch (e: Exception) {
+                    Log.w(TAG, "setSizeFromLayout failed", e)
+                }
+                squareFixApplied = false
+            }
+        }
+
+        private fun allowFixedSize(): Boolean = try {
+            WallpaperService.Engine::class.java
+                .getDeclaredMethod("setFixedSizeAllowed", Boolean::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+                .invoke(this, true)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "setFixedSizeAllowed unavailable", t)
+            false
+        }
+    }
+
+    private companion object {
+        const val TAG = "MultiPictureWallpaper"
+        const val JUMP_THRESHOLD_PAGES = 0.5f
+        const val JUMP_ANIM_MS = 320f
+        /** 20 万级图库周期静默刷新间隔（10 分钟）。 */
+        const val RESCAN_INTERVAL_MS = 10 * 60_000L
+
+        /** 单次轻点按下到抬起的最大时长（ms），过滤长按。 */
+        const val TAP_MAX_DURATION_MS = 300L
+
+        /** 双击判定：两次点击时间差下限（ms），与系统 ViewConfiguration.DOUBLE_TAP_MIN_TIME 对齐。 */
+        const val DOUBLE_TAP_MIN_MS = 40L
+
+        /** 双击判定：两次点击时间差上限（ms）。 */
+        const val DOUBLE_TAP_MAX_MS = 500L
+
+        /** 双击触发后的去重冷却窗口（ms），避免 onTouchEvent 与 onCommand 重复触发。 */
+        const val DOUBLE_TAP_COOLDOWN_MS = 250L
+
+        /** mainHandler.postAtTime token，用于取消自动切换任务。 */
+        val AUTO_SWITCH_TOKEN = Any()
+
+        /**
+         * 倒影带在羽化端额外外扩的像素数：这段区域内渐变已经 CLAMP 到 alpha 0，
+         * 让 saveLayer 的裁剪边落在全透明区，避免任何取整/合成缝隙被看成一条横线。
+         */
+        const val MIRROR_EDGE_PAD = 2
+
+        /** 倒影渐变停靠点：0 = 镜面端，1 = 羽化末端；5 档逼近 smoothstep。 */
+        val MIRROR_STOP_POSITIONS = floatArrayOf(0f, 0.32f, 0.60f, 0.85f, 1f)
+
+        /** 底部倒影：自镜面向下，在 0 / 0.32 / 0.60 / 0.85 / 1 处的 alpha 比例（末档必须为 0）。 */
+        val MIRROR_FRACTIONS_DOWN = floatArrayOf(1f, 0.66f, 0.30f, 0.08f, 0f)
+
+        /** 顶部倒影：渐变方向相反（远端→镜面），因此比例序列也镜像，末档为镜面处的最浓值。 */
+        val MIRROR_FRACTIONS_UP = floatArrayOf(0f, 0.23f, 0.56f, 0.84f, 1f)
+
+        fun cacheBudgetBytes(): Int =
+            (Runtime.getRuntime().maxMemory() / 4).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+}

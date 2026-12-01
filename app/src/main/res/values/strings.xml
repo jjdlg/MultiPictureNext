@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">多图动态壁纸</string>
+    <string name="wallpaper_label">多图动态壁纸</string>
+    <string name="wallpaper_author">MultiPicture Next</string>
+    <string name="wallpaper_description">从你指定的本地文件夹中轮播多张图片，支持过渡动画与桌面滚动。</string>
+    <string name="wallpaper_placeholder_title">多图动态壁纸</string>
+    <string name="wallpaper_placeholder_hint">请在设置中选择图片文件夹</string>
+    <string name="wallpaper_hint_unreadable">无法读取图片文件夹，请重新选择或检查权限</string>
+    <string name="wallpaper_hint_empty">所选文件夹中没有图片</string>
+    <string name="wallpaper_hint_scanning">正在读取图片文件夹，请稍候…</string>
+
+    <!-- 图片来源 -->
+    <string name="group_source">图片来源</string>
+    <string name="pref_folder">图片文件夹</string>
+    <string name="pref_folder_summary_empty">未选择</string>
+    <string name="pref_folder_summary_scanning">%1$s · 读取中…</string>
+    <string name="pref_folder_summary_scanning_count">%1$s · 读取中… 已发现 %2$d 张</string>
+    <string name="pref_folder_summary_count">%1$s · %2$d 张图片</string>
+    <string name="pref_storage">存储访问权限</string>
+    <string name="pref_storage_granted_all">已授予「所有文件访问权限」</string>
+    <string name="pref_storage_granted_media">已授予图片读取权限</string>
+    <string name="pref_storage_denied">未授权 · 点按前往授权</string>
+    <string name="pref_media_only">仅授予图片读取权限</string>
+    <string name="pref_media_only_summary">只能读取图片类媒体文件</string>
+    <string name="pref_recursive">包含子文件夹</string>
+    <string name="pref_recursive_summary_on">递归读取子文件夹（跳过隐藏目录）</string>
+    <string name="pref_recursive_summary_off">仅读取当前文件夹</string>
+    <string name="toast_settings_unavailable">无法打开系统权限设置</string>
+
+    <!-- 切换与动画 -->
+    <string name="group_switch">切换与动画</string>
+    <string name="pref_interval">切换间隔</string>
+    <string name="pref_order">播放顺序</string>
+    <string name="pref_double_tap">双击切换下一张</string>
+    <string name="pref_double_tap_summary_on">在桌面空白处双击立即切换</string>
+    <string name="pref_double_tap_summary_off">已关闭</string>
+
+    <!-- 过渡效果 -->
+    <string name="group_transition">过渡效果</string>
+    <string name="pref_transition">切换动画</string>
+    <string name="pref_transition_duration">动画时长</string>
+    <string name="pref_screen_transition">屏间过渡</string>
+    <string name="pref_screen_transition_summary_follow">图片随桌面 1:1 平移</string>
+    <string name="pref_screen_transition_summary_crossfade">两屏停在原位交叉淡化</string>
+    <string name="pref_screen_transition_summary_fade_inout">中途经过背景色再淡入</string>
+    <string name="pref_screen_transition_summary_zoom_inout">半速平移并向中心收缩</string>
+    <string name="pref_screen_transition_summary_zoom_slide">跟手平移 + 收缩 + 尾淡</string>
+    <string name="pref_screen_transition_summary_wipe">条带收放式露出</string>
+    <string name="pref_screen_transition_summary_card">新屏从侧上方盖上来</string>
+    <string name="pref_screen_transition_summary_random">每次翻页轮转取一种</string>
+
+    <!-- 显示与缩放 -->
+    <string name="group_display">显示与缩放</string>
+    <string name="pref_scale_mode">缩放方式</string>
+    <string name="pref_scale_mode_summary_crop">等比放大铺满屏幕，不留空白</string>
+    <string name="pref_scale_mode_summary_fit">完整显示整张图片，多余留白</string>
+    <string name="pref_scale_mode_summary_medium">介于两者之间，轻微裁切</string>
+    <string name="pref_background">留白背景</string>
+    <string name="pref_auto_rotate">按方向自动旋转</string>
+    <string name="pref_auto_rotate_summary">按 EXIF 方向校正图片</string>
+    <string name="pref_square_fix">壁纸窗口修正</string>
+    <string name="pref_square_fix_summary">修正 HyperOS 把竖图横向拉宽的问题</string>
+    <string name="pref_reflection">显示倒影</string>
+    <string name="pref_reflection_summary_on">在图片底部生成渐隐镜像</string>
+    <string name="pref_reflection_summary_off">已关闭</string>
+    <string name="pref_reflection_height">倒影高度</string>
+    <string name="pref_reflection_alpha">倒影浓淡</string>
+
+    <!-- 桌面滚动 -->
+    <string name="group_scroll">桌面滚动</string>
+    <string name="pref_follow_scroll">跟随桌面滑动</string>
+    <string name="pref_follow_scroll_summary">单图模式：图片随桌面平移</string>
+    <string name="pref_follow_scroll_summary_per_screen">每屏模式：相邻两屏无缝衔接</string>
+    <string name="pref_follow_scroll_off_summary">关闭后画面静止</string>
+    <string name="pref_per_screen">每屏显示不同图片</string>
+    <string name="pref_per_screen_summary">按顺序为每个桌面页分配图片</string>
+
+    <!-- 锁屏与省电 -->
+    <string name="group_power">锁屏与省电</string>
+    <string name="pref_lockscreen_independent">锁屏使用独立图源</string>
+    <string name="pref_lockscreen_independent_summary_on">锁屏显示专属文件夹中的图片</string>
+    <string name="pref_lockscreen_independent_summary_off">锁屏与桌面共用同一图源</string>
+    <string name="pref_lock_folder">锁屏图片文件夹</string>
+    <string name="pref_lock_scale_mode">锁屏缩放方式</string>
+    <string name="pref_lock_scale_mode_summary_follow">与桌面保持一致</string>
+    <string name="pref_pause_on_battery_saver">省电模式下暂停动画</string>
+    <string name="pref_pause_on_battery_saver_summary">省电时跳过过渡与滑动插值</string>
+
+    <!-- 关于 -->
+    <string name="group_about">关于</string>
+    <string name="pref_version">版本</string>
+
+    <!-- 顶部状态卡片 -->
+    <string name="card_status_active">壁纸已启用</string>
+    <string name="card_status_active_desc">正在轮播所选文件夹中的原图</string>
+    <string name="card_status_inactive">壁纸未启用</string>
+    <string name="card_status_inactive_desc">设为系统动态壁纸后生效</string>
+    <string name="card_stat_indexed">%1$s 张</string>
+    <string name="card_stat_indexed_scanning">索引中…</string>
+    <string name="card_stat_indexed_empty">暂无图片</string>
+    <string name="card_stat_interval">每 %1$s</string>
+    <string name="card_stat_interval_off">仅手动</string>
+    <string name="card_stat_lock_on">锁屏独立</string>
+    <string name="card_stat_lock_off">锁屏共用</string>
+    <string name="action_set_wallpaper">设为动态壁纸</string>
+    <string name="action_reapply_wallpaper">重新应用壁纸</string>
+    <string name="toast_wallpaper_picker_unavailable">无法打开系统壁纸选择器</string>
+
+    <!-- 底部导航 -->
+    <string name="tab_overview">概览</string>
+    <string name="tab_display">显示</string>
+    <string name="tab_switch">切换</string>
+    <string name="page_overview_title">概览</string>
+    <string name="page_display_title">显示与缩放</string>
+    <string name="page_switch_title">切换与锁屏</string>
+
+    <!-- 应用内文件夹选择器 -->
+    <string name="folder_picker_title">选择文件夹</string>
+    <string name="folder_picker_loading">正在读取…</string>
+    <string name="folder_picker_no_subfolders">此文件夹没有子文件夹</string>
+    <string name="folder_picker_current_summary">%1$s · %2$d 张图片</string>
+    <string name="folder_picker_cancel">取消</string>
+    <string name="folder_picker_select">选择此文件夹</string>
+</resources>

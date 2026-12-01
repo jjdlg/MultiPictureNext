@@ -1,0 +1,261 @@
+package com.multipicture.next.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.net.Uri
+import android.os.Build
+import androidx.core.content.edit
+import androidx.core.net.toUri
+
+/** 缩放 / 裁切模式。序号与 `R.array.scale_entries` 一一对应。 */
+enum class ScaleMode {
+    /** 铺满全屏：等比放大到覆盖整个视口，多出部分裁掉。 */
+    CENTER_CROP,
+    /** 显示完整图片：等比缩放到完全放进视口，空余部分留白。 */
+    FIT_CENTER,
+    /** 中等裁切：缩放倍数取前两者的几何平均，裁掉一部分、也留一部分白边。 */
+    MEDIUM_CROP,
+}
+
+/** 图片顺序。序号与 `R.array.order_entries` 一一对应。 */
+enum class SortOrder { RANDOM, NAME, MODIFIED }
+
+/** 留白区域背景。序号与 `R.array.background_entries` 一一对应。 */
+enum class BackgroundMode { BLACK, WHITE, BLUR }
+
+/** 切图过渡效果。序号与 `R.array.transition_entries` 一一对应。 */
+enum class TransitionMode { FADE, SLIDE, ZOOM, FLIP, RANDOM, NONE }
+
+/**
+ * 屏与屏之间的过渡动画：桌面滑动翻页时，相邻两屏图片各自的位移/缩放/透明度。
+ *
+ * 对齐原版 MultiPictureLiveWallpaper 的 `draw.transition`（`getTransitionEffect()`），
+ * 取其中的 2D 子集：none/slide → [FOLLOW]，crossfade → [CROSSFADE]，
+ * fade_inout → [FADE_INOUT]，zoom_inout → [ZOOM_INOUT]，zoom_slide → [ZOOM_SLIDE]，
+ * wipe → [WIPE]，card → [CARD]，random → [RANDOM]。
+ *
+ * 原版的 cube / cube_inside / rotation_3d / swing / swap / bookshelf / slide_3d 依赖 GL 的
+ * 透视与逐面渲染，Canvas 下无法等价实现，故未纳入；需要时可按 [RANDOM] 之外的枚举继续扩展。
+ *
+ * 序号与 `R.array.screen_transition_entries` 一一对应。
+ */
+enum class ScreenTransition {
+    /** 跟手滑动：图片随桌面 1:1 平移，不做额外特效（即原版的 slide，也是本项目改造前的行为）。 */
+    FOLLOW,
+    /** 交叉淡入：两屏都停在原位，旧的淡出、新的淡入。 */
+    CROSSFADE,
+    /** 淡出淡入：中途经过背景色，再淡入下一屏。 */
+    FADE_INOUT,
+    /** 缩放进出：图片以半速平移，并向中心收缩。 */
+    ZOOM_INOUT,
+    /** 缩放滑动：图片跟手平移 + 向中心缩放 + 尾部淡出。 */
+    ZOOM_SLIDE,
+    /** 擦除：两屏都停在原位，各自露出一条随时间收放的竖条，中间合拢。 */
+    WIPE,
+    /** 卡片：新的一屏从侧上方盖上来，旧的一屏保持不动。 */
+    CARD,
+    /** 随机：每开始一次翻页，在 [FOLLOW]..[CARD] 中轮转取一个（对齐原版 random 的取法）。 */
+    RANDOM,
+}
+
+/** 壁纸服务读取的一份完整配置快照。 */
+data class WallpaperConfig(
+    val folderUri: Uri?,
+    val folderPath: String?,
+    val order: SortOrder,
+    val scaleMode: ScaleMode,
+    val background: BackgroundMode,
+    val respectExif: Boolean,
+    val followScroll: Boolean,
+    val perScreen: Boolean,
+    val squareSurfaceFix: Boolean,
+    /** 递归读取子文件夹。 */
+    val recursive: Boolean,
+    /** 自动切换间隔的下标（对应 R.array.interval_entries）。 */
+    val intervalIndex: Int,
+    /** 桌面双击切换下一张。 */
+    val doubleTap: Boolean,
+    /** 锁屏使用独立图源。 */
+    val lockEnabled: Boolean,
+    val lockFolderUri: Uri?,
+    val lockFolderPath: String?,
+    /** 锁屏专用缩放方式；null 表示“跟随桌面”。 */
+    val lockScreenScaleMode: ScaleMode?,
+    /** 切图过渡效果模式。 */
+    val transitionMode: TransitionMode,
+    /** 过渡动画时长（毫秒）。 */
+    val transitionDurationMs: Long,
+    /** 屏间过渡动画下标（对应 R.array.screen_transition_entries）。 */
+    val screenTransitionIndex: Int,
+    /** 是否显示底部倒影。 */
+    val showReflection: Boolean,
+    /** 倒影高度与图片高度之比。 */
+    val reflectionHeightRatio: Float,
+    /** 倒影最高点的不透明度（0..1）。 */
+    val reflectionMaxAlpha: Float,
+    /** 省电模式开启时暂停自动切换。 */
+    val powerSave: Boolean,
+) {
+    /** 自动切换间隔（毫秒）；0 表示从不自动切换。 */
+    val intervalMs: Long get() = WallpaperPrefs.intervalMsOf(intervalIndex)
+
+    /** 锁屏实际生效的缩放方式：配置了独立项就用它，否则继承桌面。 */
+    val effectiveLockScaleMode: ScaleMode get() = lockScreenScaleMode ?: scaleMode
+
+    /** 按当前是否锁屏取出该用的缩放方式，绘制/解码统一走这里。 */
+    fun scaleModeFor(locked: Boolean): ScaleMode = if (locked) effectiveLockScaleMode else scaleMode
+
+    /** 屏与屏切换时实际使用的过渡效果。 */
+    val screenTransition: ScreenTransition
+        get() = ScreenTransition.entries.getOrElse(screenTransitionIndex) { ScreenTransition.RANDOM }
+}
+
+/**
+ * 设置项的持久化（SharedPreferences）。设置页与壁纸服务运行在同一进程，
+ * 服务通过 [SharedPreferences.OnSharedPreferenceChangeListener] 实时感知变更。
+ */
+object WallpaperPrefs {
+    private const val FILE = "wallpaper_settings"
+
+    const val KEY_FOLDER_URI = "folder_tree_uri"
+    const val KEY_FOLDER_PATH = "folder_path"
+    const val KEY_ORDER = "order"
+    const val KEY_SCALE_MODE = "scale_mode"
+    const val KEY_BACKGROUND = "background"
+    const val KEY_EXIF = "exif_rotate"
+    const val KEY_FOLLOW_SCROLL = "follow_scroll"
+    const val KEY_PER_SCREEN = "per_screen"
+    const val KEY_SQUARE_FIX = "square_surface_fix"
+    const val KEY_RECURSIVE = "recursive_scan"
+    const val KEY_INTERVAL = "interval_index"
+    const val KEY_DOUBLE_TAP = "double_tap"
+    const val KEY_LOCK_ENABLED = "lockscreen_independent"
+    const val KEY_LOCK_FOLDER_URI = "lock_folder_tree_uri"
+    const val KEY_LOCK_FOLDER_PATH = "lock_folder_path"
+    const val KEY_LOCK_SCALE_MODE = "lock_scale_mode"
+    const val KEY_TRANSITION = "transition_mode"
+    const val KEY_TRANSITION_DURATION = "transition_duration"
+    const val KEY_SCREEN_TRANSITION = "screen_transition"
+    const val KEY_REFLECTION = "show_reflection"
+    const val KEY_REFLECTION_HEIGHT = "reflection_height"
+    const val KEY_REFLECTION_ALPHA = "reflection_alpha"
+    const val KEY_POWER_SAVE = "pause_power_saver"
+
+    const val DEFAULT_ORDER = 1              // 按文件名
+    const val DEFAULT_SCALE_MODE = 0         // 铺满全屏
+    const val DEFAULT_BACKGROUND = 0         // 黑色
+    const val DEFAULT_EXIF = true
+    const val DEFAULT_FOLLOW_SCROLL = true
+    const val DEFAULT_PER_SCREEN = false
+    const val DEFAULT_RECURSIVE = true
+    const val DEFAULT_INTERVAL = 0           // 30 秒
+    const val DEFAULT_DOUBLE_TAP = true
+    const val DEFAULT_LOCK_ENABLED = false
+    /** 锁屏缩放方式下标；0 = 跟随桌面，1..3 = ScaleMode.entries 顺序。 */
+    const val DEFAULT_LOCK_SCALE_MODE = 0
+    const val DEFAULT_TRANSITION = 5         // NONE（无过渡）
+    const val DEFAULT_TRANSITION_DURATION = 1 // 标准 0.6 秒
+    /** 屏间过渡下标；0 = 跟手滑动，7 = 随机（对齐原版 draw.transition 默认 random）。 */
+    const val DEFAULT_SCREEN_TRANSITION = 7
+    const val DEFAULT_REFLECTION = false
+    const val DEFAULT_REFLECTION_HEIGHT = 0  // 25%
+    const val DEFAULT_REFLECTION_ALPHA = 0   // 淡
+    const val DEFAULT_POWER_SAVE = true
+
+    /** 与 R.array.interval_entries 一一对应的切换间隔（毫秒）；最后一项 0 = 从不。 */
+    val INTERVAL_MS = longArrayOf(30_000L, 60_000L, 300_000L, 900_000L, 3_600_000L, 0L)
+
+    /** 与 R.array.duration_entries 一一对应的过渡动画时长（毫秒）。 */
+    val TRANSITION_DURATION_MS = longArrayOf(300L, 600L, 1_200L)
+
+    /** 与 R.array.reflection_height_entries 一一对应的倒影高度比例。 */
+    val REFLECTION_HEIGHT_RATIOS = floatArrayOf(0.25f, 0.40f, 0.60f)
+
+    /** 与 R.array.reflection_alpha_entries 一一对应的倒影最大不透明度（0..1）。 */
+    val REFLECTION_MAX_ALPHAS = floatArrayOf(0.4f, 0.6f, 0.8f)
+
+    fun intervalMsOf(index: Int): Long = INTERVAL_MS.getOrElse(index) { 0L }
+
+    /**
+     * 锁屏缩放方式下标 → [ScaleMode]。
+     * 0 表示“跟随桌面”（返回 null），1..N 对应 `ScaleMode.entries`。
+     */
+    fun lockScaleModeOf(index: Int): ScaleMode? = ScaleMode.entries.getOrNull(index - 1)
+
+    /** HyperOS / MIUI 的方形壁纸窗口修正：仅在小米系设备上默认开启。 */
+    val defaultSquareFix: Boolean
+        get() {
+            val names = listOf(Build.MANUFACTURER, Build.BRAND).map { it.orEmpty().lowercase() }
+            return names.any { it == "xiaomi" || it == "redmi" || it == "poco" }
+        }
+
+    fun prefs(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+
+    fun load(prefs: SharedPreferences): WallpaperConfig = WallpaperConfig(
+        folderUri = prefs.getString(KEY_FOLDER_URI, null)?.toUri(),
+        folderPath = prefs.getString(KEY_FOLDER_PATH, null),
+        order = SortOrder.entries.getOrElse(prefs.getInt(KEY_ORDER, DEFAULT_ORDER)) { SortOrder.NAME },
+        scaleMode = ScaleMode.entries.getOrElse(prefs.getInt(KEY_SCALE_MODE, DEFAULT_SCALE_MODE)) {
+            ScaleMode.CENTER_CROP
+        },
+        background = BackgroundMode.entries.getOrElse(prefs.getInt(KEY_BACKGROUND, DEFAULT_BACKGROUND)) {
+            BackgroundMode.BLACK
+        },
+        respectExif = prefs.getBoolean(KEY_EXIF, DEFAULT_EXIF),
+        followScroll = prefs.getBoolean(KEY_FOLLOW_SCROLL, DEFAULT_FOLLOW_SCROLL),
+        perScreen = prefs.getBoolean(KEY_PER_SCREEN, DEFAULT_PER_SCREEN),
+        squareSurfaceFix = prefs.getBoolean(KEY_SQUARE_FIX, defaultSquareFix),
+        recursive = prefs.getBoolean(KEY_RECURSIVE, DEFAULT_RECURSIVE),
+        intervalIndex = prefs.getInt(KEY_INTERVAL, DEFAULT_INTERVAL)
+            .coerceIn(0, INTERVAL_MS.lastIndex),
+        doubleTap = prefs.getBoolean(KEY_DOUBLE_TAP, DEFAULT_DOUBLE_TAP),
+        lockEnabled = prefs.getBoolean(KEY_LOCK_ENABLED, DEFAULT_LOCK_ENABLED),
+        lockFolderUri = prefs.getString(KEY_LOCK_FOLDER_URI, null)?.toUri(),
+        lockFolderPath = prefs.getString(KEY_LOCK_FOLDER_PATH, null),
+        lockScreenScaleMode = lockScaleModeOf(
+            prefs.getInt(KEY_LOCK_SCALE_MODE, DEFAULT_LOCK_SCALE_MODE),
+        ),
+        transitionMode = TransitionMode.entries.getOrElse(
+            prefs.getInt(KEY_TRANSITION, DEFAULT_TRANSITION),
+        ) { TransitionMode.NONE },
+        transitionDurationMs = TRANSITION_DURATION_MS.getOrElse(
+            prefs.getInt(KEY_TRANSITION_DURATION, DEFAULT_TRANSITION_DURATION),
+        ) { 600L },
+        screenTransitionIndex = prefs.getInt(KEY_SCREEN_TRANSITION, DEFAULT_SCREEN_TRANSITION)
+            .coerceIn(0, ScreenTransition.entries.lastIndex),
+        showReflection = prefs.getBoolean(KEY_REFLECTION, DEFAULT_REFLECTION),
+        reflectionHeightRatio = REFLECTION_HEIGHT_RATIOS.getOrElse(
+            prefs.getInt(KEY_REFLECTION_HEIGHT, DEFAULT_REFLECTION_HEIGHT),
+        ) { 0.25f },
+        reflectionMaxAlpha = REFLECTION_MAX_ALPHAS.getOrElse(
+            prefs.getInt(KEY_REFLECTION_ALPHA, DEFAULT_REFLECTION_ALPHA),
+        ) { 0.4f },
+        powerSave = prefs.getBoolean(KEY_POWER_SAVE, DEFAULT_POWER_SAVE),
+    )
+
+    fun saveFolder(context: Context, uri: Uri, path: String?, lock: Boolean) {
+        prefs(context).edit {
+            if (lock) {
+                putString(KEY_LOCK_FOLDER_URI, uri.toString())
+                if (path != null) putString(KEY_LOCK_FOLDER_PATH, path) else remove(KEY_LOCK_FOLDER_PATH)
+            } else {
+                putString(KEY_FOLDER_URI, uri.toString())
+                if (path != null) putString(KEY_FOLDER_PATH, path) else remove(KEY_FOLDER_PATH)
+            }
+        }
+    }
+
+    /** 应用内选择器直接用绝对路径保存，不再需要 SAF Uri。 */
+    fun saveFolder(context: Context, absolutePath: String, lock: Boolean) {
+        prefs(context).edit {
+            if (lock) {
+                putString(KEY_LOCK_FOLDER_PATH, absolutePath)
+                remove(KEY_LOCK_FOLDER_URI)   // 清除旧 SAF Uri，避免歧义
+            } else {
+                putString(KEY_FOLDER_PATH, absolutePath)
+                remove(KEY_FOLDER_URI)
+            }
+        }
+    }
+}

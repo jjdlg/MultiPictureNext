@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 动态壁纸元数据：系统壁纸选择器读取此处的缩略图、描述与设置入口 -->
+<wallpaper xmlns:android="http://schemas.android.com/apk/res/android"
+    android:author="@string/wallpaper_author"
+    android:description="@string/wallpaper_description"
+    android:settingsActivity="com.multipicture.next.MainActivity"
+    android:showMetadataInPreview="true"
+    android:thumbnail="@drawable/wallpaper_thumbnail" />

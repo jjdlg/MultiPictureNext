@@ -1,0 +1,1022 @@
+package com.multipicture.next.ui.settings
+
+import android.content.Context
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.ArrayRes
+import androidx.annotation.StringRes
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathBuilder
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringArrayResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
+import com.multipicture.next.BuildConfig
+import com.multipicture.next.R
+import com.multipicture.next.data.FolderScanner
+import com.multipicture.next.data.WallpaperPrefs
+import com.multipicture.next.util.StorageAccess
+import com.multipicture.next.util.WallpaperLauncher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.FloatingNavigationBar
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.SmallTitle
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.preference.ArrowPreference
+import top.yukonga.miuix.kmp.preference.SwitchPreference
+import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.utils.overScrollVertical
+import java.io.File
+import java.text.NumberFormat
+
+/** 底部导航的三个页面：概览 / 显示 / 切换。 */
+private enum class SettingsTab(@StringRes val label: Int, @StringRes val largeTitle: Int) {
+    OVERVIEW(R.string.tab_overview, R.string.page_overview_title),
+    DISPLAY(R.string.tab_display, R.string.page_display_title),
+    SWITCH(R.string.tab_switch, R.string.page_switch_title),
+}
+
+/**
+ * Miuix 设置主界面（HyperOS 风格三段式）。
+ *
+ * 结构：`Scaffold(topBar = TopAppBar(大标题折叠), bottomBar = FloatingNavigationBar)`，
+ * 内容按 Tab 拆成三条较短的 `LazyColumn`，每页只放 2～3 组设置，避免单页无限下拉；
+ * 内容区通过 `innerPadding` 自动避让顶栏与底部悬浮胶囊导航（Miuix Scaffold 的 bottom padding
+ * 已等于 bottomBar 的整体高度，所以这里不再叠加 navigationBars 高度）。
+ *
+ * @param resumeTick Activity 每次 onResume 自增，用于在从系统设置页返回后刷新权限 / 壁纸状态。
+ */
+@Composable
+fun SettingsScreen(resumeTick: Int) {
+    val context = LocalContext.current
+    val scrollBehavior = MiuixScrollBehavior()
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+
+    var permissionRefresh by remember { mutableIntStateOf(0) }
+    var folderRefresh by remember { mutableIntStateOf(0) }
+    var lockFolderRefresh by remember { mutableIntStateOf(0) }
+    val storageLevel = remember(resumeTick, permissionRefresh) { StorageAccess.level(context) }
+    val wallpaperActive = remember(resumeTick) { WallpaperLauncher.isActive(context) }
+
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { permissionRefresh++ }
+
+    var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    // 应用内文件夹选择器显示状态：null=不显示，false=主图源，true=锁屏图源
+    var showFolderPicker by remember { mutableStateOf<Boolean?>(null) }
+
+    // 概览卡片统计：流式扫描，20 万级图片也不会一次性阻塞
+    val mainFolder = prefs.getString(WallpaperPrefs.KEY_FOLDER_PATH, null)
+        ?: prefs.getString(WallpaperPrefs.KEY_FOLDER_URI, null)
+    val indexedCount by rememberIndexedCount(
+        folderLabel = mainFolder,
+        refreshKey = folderRefresh + resumeTick * 1000 + permissionRefresh * 7,
+    )
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            topBar = {
+                val tab = SettingsTab.entries[tabIndex]
+                TopAppBar(
+                    title = stringResource(tab.label),
+                    largeTitle = stringResource(tab.largeTitle),
+                    scrollBehavior = scrollBehavior,
+                )
+            },
+            bottomBar = {
+                FloatingNavigationBar(
+                    color = MiuixTheme.colorScheme.surfaceContainer,
+                    cornerRadius = 26.dp,
+                    horizontalOutSidePadding = 44.dp,
+                    shadowElevation = 2.dp,
+                ) {
+                    SettingsTab.entries.forEachIndexed { index, tab ->
+                        NavigationItem(
+                            selected = tabIndex == index,
+                            icon = tabIcon(tab),
+                            label = stringResource(tab.label),
+                            onClick = { tabIndex = index },
+                        )
+                    }
+                }
+            },
+        ) { innerPadding ->
+            val contentPadding = PaddingValues(
+                top = innerPadding.calculateTopPadding(),
+                bottom = innerPadding.calculateBottomPadding(),
+            )
+            val scrollConnection = scrollBehavior.nestedScrollConnection
+            when (SettingsTab.entries[tabIndex]) {
+                SettingsTab.OVERVIEW -> OverviewTab(
+                    contentPadding = contentPadding,
+                    scrollConnection = scrollConnection,
+                    active = wallpaperActive,
+                    indexedCount = indexedCount,
+                    storageLevel = storageLevel,
+                    resumeTick = resumeTick,
+                    permissionRefresh = permissionRefresh,
+                    folderRefresh = folderRefresh,
+                    onPickFolder = { showFolderPicker = false },
+                    onRequestAllFiles = {
+                        if (StorageAccess.usesAllFilesSettings) {
+                            if (!StorageAccess.openAllFilesSettings(context)) {
+                                context.toast(R.string.toast_settings_unavailable)
+                            }
+                        } else {
+                            mediaPermissionLauncher.launch(StorageAccess.mediaPermission)
+                        }
+                    },
+                    onRequestMediaOnly = { mediaPermissionLauncher.launch(StorageAccess.mediaPermission) },
+                )
+
+                SettingsTab.DISPLAY -> DisplayTab(
+                    contentPadding = contentPadding,
+                    scrollConnection = scrollConnection,
+                )
+
+                SettingsTab.SWITCH -> SwitchTab(
+                    contentPadding = contentPadding,
+                    scrollConnection = scrollConnection,
+                    lockFolderRefresh = lockFolderRefresh + resumeTick * 1000,
+                    onPickLockFolder = { showFolderPicker = true },
+                )
+            }
+        }
+
+        // ---- 应用内文件夹选择器（全屏叠加）----
+        val pickerLock = showFolderPicker
+        if (pickerLock != null) {
+            val currentPath = if (pickerLock) {
+                prefs.getString(WallpaperPrefs.KEY_LOCK_FOLDER_PATH, null)
+            } else {
+                prefs.getString(WallpaperPrefs.KEY_FOLDER_PATH, null)
+            }
+            FolderPickerScreen(
+                initialPath = currentPath,
+                onConfirm = { dir: File ->
+                    WallpaperPrefs.saveFolder(context, dir.absolutePath, pickerLock)
+                    if (pickerLock) lockFolderRefresh++ else folderRefresh++
+                    showFolderPicker = null
+                },
+                onDismiss = { showFolderPicker = null },
+            )
+        }
+    }
+}
+
+// ============================ 页面骨架 ============================
+
+/**
+ * 统一的设置页骨架：`LazyColumn` + 顶部/底部沉浸避让 + 末尾 16dp 呼吸留白。
+ * 底栏高度已由 Scaffold 计入 [contentPadding]，最后一项不会被胶囊导航遮住。
+ */
+@Composable
+private fun SettingsPage(
+    contentPadding: PaddingValues,
+    scrollConnection: NestedScrollConnection,
+    content: LazyListScope.() -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .overScrollVertical()
+            .nestedScroll(scrollConnection),
+        contentPadding = contentPadding,
+        overscrollEffect = null,
+    ) {
+        content()
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+// ============================ 概览 ============================
+
+@Composable
+private fun OverviewTab(
+    contentPadding: PaddingValues,
+    scrollConnection: NestedScrollConnection,
+    active: Boolean,
+    indexedCount: Int,
+    storageLevel: StorageAccess.Level,
+    resumeTick: Int,
+    permissionRefresh: Int,
+    folderRefresh: Int,
+    onPickFolder: () -> Unit,
+    onRequestAllFiles: () -> Unit,
+    onRequestMediaOnly: () -> Unit,
+) {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    val intervalEntries = stringArrayResource(R.array.interval_entries)
+    val intervalIndex = remember(resumeTick) {
+        prefs.getInt(WallpaperPrefs.KEY_INTERVAL, WallpaperPrefs.DEFAULT_INTERVAL)
+    }
+    val intervalText = if (WallpaperPrefs.intervalMsOf(intervalIndex) <= 0L) {
+        stringResource(R.string.card_stat_interval_off)
+    } else {
+        stringResource(
+            R.string.card_stat_interval,
+            intervalEntries.getOrNull(intervalIndex).orEmpty(),
+        )
+    }
+    val lockIndependent = remember(resumeTick) {
+        prefs.getBoolean(WallpaperPrefs.KEY_LOCK_ENABLED, WallpaperPrefs.DEFAULT_LOCK_ENABLED)
+    }
+    val indexedText = when {
+        indexedCount < 0 -> stringResource(R.string.card_stat_indexed_scanning)
+        indexedCount == 0 -> stringResource(R.string.card_stat_indexed_empty)
+        else -> stringResource(
+            R.string.card_stat_indexed,
+            NumberFormat.getIntegerInstance().format(indexedCount.toLong()),
+        )
+    }
+
+    SettingsPage(contentPadding, scrollConnection) {
+        item {
+            StatusBanner(
+                active = active,
+                indexedText = indexedText,
+                intervalText = intervalText,
+                lockText = stringResource(
+                    if (lockIndependent) R.string.card_stat_lock_on else R.string.card_stat_lock_off,
+                ),
+                onApply = {
+                    if (!WallpaperLauncher.open(context)) {
+                        context.toast(R.string.toast_wallpaper_picker_unavailable)
+                    }
+                },
+            )
+        }
+
+        item { SmallTitle(text = stringResource(R.string.group_source)) }
+        item {
+            SettingsCard {
+                FolderPreference(
+                    refreshKey = folderRefresh + resumeTick * 1000 + permissionRefresh * 7,
+                    lock = false,
+                    onClick = onPickFolder,
+                )
+                StoragePreferences(
+                    storageLevel = storageLevel,
+                    onRequestAllFiles = onRequestAllFiles,
+                    onRequestMediaOnly = onRequestMediaOnly,
+                )
+                PrefSwitch(
+                    title = R.string.pref_recursive,
+                    key = WallpaperPrefs.KEY_RECURSIVE,
+                    default = WallpaperPrefs.DEFAULT_RECURSIVE,
+                ) { checked ->
+                    if (checked) R.string.pref_recursive_summary_on else R.string.pref_recursive_summary_off
+                }
+            }
+        }
+
+        item { SmallTitle(text = stringResource(R.string.group_about)) }
+        item {
+            SettingsCard {
+                ArrowPreference(
+                    title = stringResource(R.string.pref_version),
+                    summary = BuildConfig.VERSION_NAME,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 概览页顶部状态卡片：柔和的主题色浅底 + 强调色对勾，三枚单行统计胶囊。
+ * 已启用时用 10% 主题色铺底（比 primaryContainer 更克制），未启用时退回中性容器。
+ */
+@Composable
+private fun StatusBanner(
+    active: Boolean,
+    indexedText: String,
+    intervalText: String,
+    lockText: String,
+    onApply: () -> Unit,
+) {
+    val scheme = MiuixTheme.colorScheme
+    val container = if (active) scheme.primary.copy(alpha = 0.10f) else scheme.surfaceContainerHigh
+    val accent = if (active) scheme.primary else scheme.onSurfaceVariantSummary
+    val titleColor = if (active) scheme.primary else scheme.onSurface
+    val bodyColor = scheme.onSurfaceVariantSummary
+    val chipBg = if (active) scheme.primary.copy(alpha = 0.09f) else scheme.onSurface.copy(alpha = 0.06f)
+    val chipText = if (active) scheme.primary else scheme.onSurfaceVariantSummary
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .padding(top = 6.dp, bottom = 2.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .background(container)
+            .padding(horizontal = 18.dp, vertical = 16.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(
+                        if (active) R.string.card_status_active else R.string.card_status_inactive,
+                    ),
+                    style = MiuixTheme.textStyles.title3,
+                    fontWeight = FontWeight.SemiBold,
+                    color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = stringResource(
+                        if (active) R.string.card_status_active_desc else R.string.card_status_inactive_desc,
+                    ),
+                    modifier = Modifier.padding(top = 3.dp),
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = bodyColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = CheckMarkIcon,
+                    contentDescription = null,
+                    modifier = Modifier.size(22.dp),
+                    tint = accent,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.padding(top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            StatChip(text = indexedText, background = chipBg, color = chipText, modifier = Modifier.weight(1.3f))
+            StatChip(text = intervalText, background = chipBg, color = chipText, modifier = Modifier.weight(1f))
+            StatChip(text = lockText, background = chipBg, color = chipText, modifier = Modifier.weight(1f))
+        }
+
+        TextButton(
+            text = stringResource(
+                if (active) R.string.action_reapply_wallpaper else R.string.action_set_wallpaper,
+            ),
+            onClick = onApply,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp),
+            colors = ButtonDefaults.textButtonColorsPrimary(),
+        )
+    }
+}
+
+/** 单行统计胶囊：不换行、超长省略，避免拥挤折行。 */
+@Composable
+private fun RowScope.StatChip(
+    text: String,
+    background: Color,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = text,
+        modifier = modifier
+            .clip(RoundedCornerShape(9.dp))
+            .background(background)
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+        style = MiuixTheme.textStyles.footnote1,
+        color = color,
+        textAlign = TextAlign.Center,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+// ============================ 显示与缩放 ============================
+
+@Composable
+private fun DisplayTab(
+    contentPadding: PaddingValues,
+    scrollConnection: NestedScrollConnection,
+) {
+    SettingsPage(contentPadding, scrollConnection) {
+        item { SmallTitle(text = stringResource(R.string.group_display)) }
+        item {
+            SettingsCard {
+                PrefDropdown(
+                    R.string.pref_scale_mode,
+                    R.array.scale_entries,
+                    WallpaperPrefs.KEY_SCALE_MODE,
+                    WallpaperPrefs.DEFAULT_SCALE_MODE,
+                    summaries = SCALE_SUMMARIES,
+                )
+                PrefDropdown(
+                    R.string.pref_background,
+                    R.array.background_entries,
+                    WallpaperPrefs.KEY_BACKGROUND,
+                    WallpaperPrefs.DEFAULT_BACKGROUND,
+                )
+                PrefSwitch(
+                    R.string.pref_auto_rotate,
+                    WallpaperPrefs.KEY_EXIF,
+                    WallpaperPrefs.DEFAULT_EXIF,
+                ) { R.string.pref_auto_rotate_summary }
+                PrefSwitch(
+                    R.string.pref_square_fix,
+                    WallpaperPrefs.KEY_SQUARE_FIX,
+                    WallpaperPrefs.defaultSquareFix,
+                ) { R.string.pref_square_fix_summary }
+                ReflectionPreferences()
+            }
+        }
+
+        item { SmallTitle(text = stringResource(R.string.group_scroll)) }
+        item { ScrollPreferences() }
+    }
+}
+
+private val SCALE_SUMMARIES = listOf(
+    R.string.pref_scale_mode_summary_crop,
+    R.string.pref_scale_mode_summary_fit,
+    R.string.pref_scale_mode_summary_medium,
+)
+
+// ============================ 切换与锁屏 ============================
+
+@Composable
+private fun SwitchTab(
+    contentPadding: PaddingValues,
+    scrollConnection: NestedScrollConnection,
+    lockFolderRefresh: Int,
+    onPickLockFolder: () -> Unit,
+) {
+    SettingsPage(contentPadding, scrollConnection) {
+        item { SmallTitle(text = stringResource(R.string.group_switch)) }
+        item {
+            SettingsCard {
+                PrefDropdown(
+                    R.string.pref_interval,
+                    R.array.interval_entries,
+                    WallpaperPrefs.KEY_INTERVAL,
+                    WallpaperPrefs.DEFAULT_INTERVAL,
+                )
+                PrefDropdown(
+                    R.string.pref_order,
+                    R.array.order_entries,
+                    WallpaperPrefs.KEY_ORDER,
+                    WallpaperPrefs.DEFAULT_ORDER,
+                )
+                PrefSwitch(
+                    title = R.string.pref_double_tap,
+                    key = WallpaperPrefs.KEY_DOUBLE_TAP,
+                    default = WallpaperPrefs.DEFAULT_DOUBLE_TAP,
+                ) { checked ->
+                    if (checked) R.string.pref_double_tap_summary_on else R.string.pref_double_tap_summary_off
+                }
+            }
+        }
+
+        item { SmallTitle(text = stringResource(R.string.group_transition)) }
+        item {
+            SettingsCard {
+                PrefDropdown(
+                    R.string.pref_transition,
+                    R.array.transition_entries,
+                    WallpaperPrefs.KEY_TRANSITION,
+                    WallpaperPrefs.DEFAULT_TRANSITION,
+                )
+                PrefDropdown(
+                    R.string.pref_transition_duration,
+                    R.array.duration_entries,
+                    WallpaperPrefs.KEY_TRANSITION_DURATION,
+                    WallpaperPrefs.DEFAULT_TRANSITION_DURATION,
+                )
+                PrefDropdown(
+                    R.string.pref_screen_transition,
+                    R.array.screen_transition_entries,
+                    WallpaperPrefs.KEY_SCREEN_TRANSITION,
+                    WallpaperPrefs.DEFAULT_SCREEN_TRANSITION,
+                    summaries = SCREEN_TRANSITION_SUMMARIES,
+                )
+            }
+        }
+
+        item { SmallTitle(text = stringResource(R.string.group_power)) }
+        item {
+            LockScreenPreferences(
+                lockFolderRefresh = lockFolderRefresh,
+                onPickLockFolder = onPickLockFolder,
+            )
+        }
+    }
+}
+
+/** 与 ScreenTransition 枚举 / R.array.screen_transition_entries 一一对应。 */
+private val SCREEN_TRANSITION_SUMMARIES = listOf(
+    R.string.pref_screen_transition_summary_follow,
+    R.string.pref_screen_transition_summary_crossfade,
+    R.string.pref_screen_transition_summary_fade_inout,
+    R.string.pref_screen_transition_summary_zoom_inout,
+    R.string.pref_screen_transition_summary_zoom_slide,
+    R.string.pref_screen_transition_summary_wipe,
+    R.string.pref_screen_transition_summary_card,
+    R.string.pref_screen_transition_summary_random,
+)
+
+// ============================ 通用组件 ============================
+
+/** 图片文件夹：摘要显示真实路径与图片数量，流式边扫边更新计数。lock=true 时显示锁屏图源。 */
+@Composable
+private fun FolderPreference(refreshKey: Int, lock: Boolean, onClick: () -> Unit) {
+    val context = LocalContext.current
+    val emptySummary = stringResource(R.string.pref_folder_summary_empty)
+    val uriKey = if (lock) WallpaperPrefs.KEY_LOCK_FOLDER_URI else WallpaperPrefs.KEY_FOLDER_URI
+    val pathKey = if (lock) WallpaperPrefs.KEY_LOCK_FOLDER_PATH else WallpaperPrefs.KEY_FOLDER_PATH
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+
+    val summary by produceState(initialValue = emptySummary, refreshKey) {
+        val folderPath = prefs.getString(pathKey, null)
+            ?: prefs.getString(uriKey, null) // fallback for entries saved before in-app picker
+        if (folderPath == null) {
+            value = emptySummary
+            return@produceState
+        }
+        val label = folderPath
+        value = context.getString(R.string.pref_folder_summary_scanning, label)
+
+        val recursive = prefs.getBoolean(WallpaperPrefs.KEY_RECURSIVE, WallpaperPrefs.DEFAULT_RECURSIVE)
+        var seen = 0
+        launch(Dispatchers.IO) {
+            FolderScanner.countStreaming(
+                context = context,
+                folderUri = prefs.getString(uriKey, null)?.let { android.net.Uri.parse(it) },
+                folderPath = folderPath,
+                recursive = recursive,
+                isCancelled = { false },
+                onProgress = { count ->
+                    seen = count
+                    value = context.getString(R.string.pref_folder_summary_scanning_count, label, count)
+                },
+            )
+            value = context.getString(R.string.pref_folder_summary_count, label, seen)
+        }.join()
+    }
+
+    ArrowPreference(
+        title = stringResource(if (lock) R.string.pref_lock_folder else R.string.pref_folder),
+        summary = summary,
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun StoragePreferences(
+    storageLevel: StorageAccess.Level,
+    onRequestAllFiles: () -> Unit,
+    onRequestMediaOnly: () -> Unit,
+) {
+    ArrowPreference(
+        title = stringResource(R.string.pref_storage),
+        summary = stringResource(
+            when (storageLevel) {
+                StorageAccess.Level.ALL_FILES -> R.string.pref_storage_granted_all
+                StorageAccess.Level.MEDIA_IMAGES -> R.string.pref_storage_granted_media
+                StorageAccess.Level.NONE -> R.string.pref_storage_denied
+            },
+        ),
+        onClick = onRequestAllFiles,
+    )
+    if (StorageAccess.usesAllFilesSettings && storageLevel == StorageAccess.Level.NONE) {
+        ArrowPreference(
+            title = stringResource(R.string.pref_media_only),
+            summary = stringResource(R.string.pref_media_only_summary),
+            onClick = onRequestMediaOnly,
+        )
+    }
+}
+
+@Composable
+private fun ReflectionPreferences() {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    var showReflection by remember {
+        mutableStateOf(prefs.getBoolean(WallpaperPrefs.KEY_REFLECTION, WallpaperPrefs.DEFAULT_REFLECTION))
+    }
+    SwitchPreference(
+        checked = showReflection,
+        onCheckedChange = {
+            showReflection = it
+            prefs.edit { putBoolean(WallpaperPrefs.KEY_REFLECTION, it) }
+        },
+        title = stringResource(R.string.pref_reflection),
+        summary = stringResource(
+            if (showReflection) R.string.pref_reflection_summary_on
+            else R.string.pref_reflection_summary_off,
+        ),
+    )
+    if (showReflection) {
+        PrefDropdown(
+            R.string.pref_reflection_height,
+            R.array.reflection_height_entries,
+            WallpaperPrefs.KEY_REFLECTION_HEIGHT,
+            WallpaperPrefs.DEFAULT_REFLECTION_HEIGHT,
+        )
+        PrefDropdown(
+            R.string.pref_reflection_alpha,
+            R.array.reflection_alpha_entries,
+            WallpaperPrefs.KEY_REFLECTION_ALPHA,
+            WallpaperPrefs.DEFAULT_REFLECTION_ALPHA,
+        )
+    }
+}
+
+@Composable
+private fun ScrollPreferences() {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    var follow by remember {
+        mutableStateOf(prefs.getBoolean(WallpaperPrefs.KEY_FOLLOW_SCROLL, WallpaperPrefs.DEFAULT_FOLLOW_SCROLL))
+    }
+    var perScreen by remember {
+        mutableStateOf(prefs.getBoolean(WallpaperPrefs.KEY_PER_SCREEN, WallpaperPrefs.DEFAULT_PER_SCREEN))
+    }
+    SettingsCard {
+        SwitchPreference(
+            checked = follow,
+            onCheckedChange = {
+                follow = it
+                prefs.edit { putBoolean(WallpaperPrefs.KEY_FOLLOW_SCROLL, it) }
+            },
+            title = stringResource(R.string.pref_follow_scroll),
+            summary = stringResource(
+                when {
+                    !follow -> R.string.pref_follow_scroll_off_summary
+                    perScreen -> R.string.pref_follow_scroll_summary_per_screen
+                    else -> R.string.pref_follow_scroll_summary
+                },
+            ),
+        )
+        SwitchPreference(
+            checked = perScreen,
+            onCheckedChange = {
+                perScreen = it
+                prefs.edit { putBoolean(WallpaperPrefs.KEY_PER_SCREEN, it) }
+            },
+            title = stringResource(R.string.pref_per_screen),
+            summary = stringResource(R.string.pref_per_screen_summary),
+        )
+    }
+}
+
+@Composable
+private fun LockScreenPreferences(
+    lockFolderRefresh: Int,
+    onPickLockFolder: () -> Unit,
+) {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    var lockEnabled by remember {
+        mutableStateOf(prefs.getBoolean(WallpaperPrefs.KEY_LOCK_ENABLED, WallpaperPrefs.DEFAULT_LOCK_ENABLED))
+    }
+    SettingsCard {
+        SwitchPreference(
+            checked = lockEnabled,
+            onCheckedChange = {
+                lockEnabled = it
+                prefs.edit { putBoolean(WallpaperPrefs.KEY_LOCK_ENABLED, it) }
+            },
+            title = stringResource(R.string.pref_lockscreen_independent),
+            summary = stringResource(
+                if (lockEnabled) R.string.pref_lockscreen_independent_summary_on
+                else R.string.pref_lockscreen_independent_summary_off,
+            ),
+        )
+        if (lockEnabled) {
+            FolderPreference(
+                refreshKey = lockFolderRefresh,
+                lock = true,
+                onClick = onPickLockFolder,
+            )
+            // 锁屏独立缩放：仅在启用锁屏独立图源时出现，紧跟在“锁屏图片文件夹”下方
+            LockScalePreference()
+        }
+        PrefSwitch(
+            title = R.string.pref_pause_on_battery_saver,
+            key = WallpaperPrefs.KEY_POWER_SAVE,
+            default = WallpaperPrefs.DEFAULT_POWER_SAVE,
+        ) { R.string.pref_pause_on_battery_saver_summary }
+    }
+}
+
+/**
+ * 锁屏缩放方式：0=跟随桌面（存 null），1..3 对应 [com.multipicture.next.data.ScaleMode] 的
+ * CENTER_CROP / FIT_CENTER / MEDIUM_CROP，壁纸服务按 Keyguard 状态取值。
+ */
+@Composable
+private fun LockScalePreference() {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    val items = stringArrayResource(R.array.lock_scale_entries).toList()
+    var selected by remember {
+        mutableIntStateOf(
+            prefs.getInt(WallpaperPrefs.KEY_LOCK_SCALE_MODE, WallpaperPrefs.DEFAULT_LOCK_SCALE_MODE)
+                .coerceIn(0, items.lastIndex),
+        )
+    }
+    val summary = if (selected == 0) {
+        stringResource(R.string.pref_lock_scale_mode_summary_follow)
+    } else {
+        stringResource(SCALE_SUMMARIES[(selected - 1).coerceIn(0, SCALE_SUMMARIES.lastIndex)])
+    }
+    WindowDropdownPreference(
+        items = items,
+        selectedIndex = selected,
+        title = stringResource(R.string.pref_lock_scale_mode),
+        summary = summary,
+        onSelectedIndexChange = { idx ->
+            selected = idx
+            prefs.edit { putInt(WallpaperPrefs.KEY_LOCK_SCALE_MODE, idx) }
+        },
+    )
+}
+
+/** HyperOS 风格卡片容器：左右 12dp 留边、卡片间 6dp 呼吸间距；内部不留额外内边距。 */
+@Composable
+private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .padding(bottom = 6.dp),
+        insideMargin = PaddingValues(0.dp),
+        content = content,
+    )
+}
+
+@Composable
+private fun PrefDropdown(
+    @StringRes title: Int,
+    @ArrayRes entries: Int,
+    key: String,
+    default: Int,
+    summaries: List<Int>? = null,
+) {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    val items = stringArrayResource(entries).toList()
+    var selected by remember {
+        mutableIntStateOf(prefs.getInt(key, default).coerceIn(0, items.lastIndex))
+    }
+    WindowDropdownPreference(
+        items = items,
+        selectedIndex = selected,
+        title = stringResource(title),
+        summary = summaries?.getOrNull(selected)?.let { stringResource(it) },
+        onSelectedIndexChange = { idx ->
+            selected = idx
+            prefs.edit { putInt(key, idx) }
+        },
+    )
+}
+
+@Composable
+private fun PrefSwitch(
+    @StringRes title: Int,
+    key: String,
+    default: Boolean,
+    summary: (Boolean) -> Int,
+) {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    var checked by remember { mutableStateOf(prefs.getBoolean(key, default)) }
+    SwitchPreference(
+        checked = checked,
+        onCheckedChange = {
+            checked = it
+            prefs.edit { putBoolean(key, it) }
+        },
+        title = stringResource(title),
+        summary = stringResource(summary(checked)),
+    )
+}
+
+/**
+ * 概览卡片用的图片数量：IO 线程流式统计，`-1` 表示正在索引，`>=0` 为已知数量。
+ * 20 万级目录下也不会一次性读进内存或在主线程阻塞。
+ */
+@Composable
+private fun rememberIndexedCount(folderLabel: String?, refreshKey: Int): State<Int> {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    return produceState(
+        initialValue = if (folderLabel == null) 0 else -1,
+        folderLabel,
+        refreshKey,
+    ) {
+        if (folderLabel == null) {
+            value = 0
+            return@produceState
+        }
+        value = -1
+        var seen = 0
+        val recursive = prefs.getBoolean(WallpaperPrefs.KEY_RECURSIVE, WallpaperPrefs.DEFAULT_RECURSIVE)
+        launch(Dispatchers.IO) {
+            FolderScanner.countStreaming(
+                context = context,
+                folderUri = prefs.getString(WallpaperPrefs.KEY_FOLDER_URI, null)?.let { android.net.Uri.parse(it) },
+                folderPath = prefs.getString(WallpaperPrefs.KEY_FOLDER_PATH, null),
+                recursive = recursive,
+                isCancelled = { false },
+                onProgress = { count ->
+                    seen = count
+                    value = count
+                },
+            )
+            value = seen
+        }.join()
+    }
+}
+
+private fun Context.toast(@StringRes message: Int) {
+    Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+}
+
+// ============================ 底部导航 ============================
+
+/**
+ * 自绘导航项：Miuix 的 [top.yukonga.miuix.kmp.basic.FloatingNavigationBarItem] 只画图标且没有选中底座，
+ * 这里改用「浅色药丸 + 主题色图标」的写法，选中态更柔和、层次更清楚。
+ */
+@Composable
+private fun NavigationItem(
+    selected: Boolean,
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    val scheme = MiuixTheme.colorScheme
+    val tint = if (selected) scheme.primary else scheme.onSurfaceContainer.copy(alpha = 0.45f)
+    val pill = if (selected) scheme.primary.copy(alpha = 0.12f) else Color.Transparent
+    Box(
+        modifier = Modifier
+            .size(width = 56.dp, height = 38.dp)
+            .clip(RoundedCornerShape(19.dp))
+            .background(pill)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            modifier = Modifier.size(23.dp),
+            tint = tint,
+        )
+    }
+}
+
+private fun tabIcon(tab: SettingsTab): ImageVector = when (tab) {
+    SettingsTab.OVERVIEW -> HomeTabIcon
+    SettingsTab.DISPLAY -> DisplayTabIcon
+    SettingsTab.SWITCH -> SwitchTabIcon
+}
+
+// ============================ 自建图标（不引入 miuix-icons 依赖） ============================
+
+/**
+ * 统一用描边（stroke）构建图标：线宽 1.6～1.8、圆头圆角，避免实心块面的生硬直角。
+ * 颜色由 `Icon(tint = …)` 通过 ColorFilter 覆盖，这里只需给一个占位色。
+ */
+private fun strokeIcon(name: String, strokeWidth: Float = 1.7f, block: PathBuilder.() -> Unit): ImageVector =
+    ImageVector.Builder(
+        name = name,
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = strokeWidth,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) { block() }
+    }.build()
+
+/** 概览：圆角房形轮廓（屋顶 + 圆角墙体）。 */
+private val HomeTabIcon: ImageVector = strokeIcon("MpHome") {
+    // 屋顶
+    moveTo(3.9f, 10.9f)
+    lineTo(12f, 4.2f)
+    lineTo(20.1f, 10.9f)
+    // 墙体：下方两角用二次贝塞尔收圆
+    moveTo(6.1f, 9.7f)
+    lineTo(6.1f, 17.3f)
+    quadTo(6.1f, 19.9f, 8.7f, 19.9f)
+    lineTo(15.3f, 19.9f)
+    quadTo(17.9f, 19.9f, 17.9f, 17.3f)
+    lineTo(17.9f, 9.7f)
+}
+
+/** 显示：圆角屏幕 + 细支架。 */
+private val DisplayTabIcon: ImageVector = strokeIcon("MpDisplay") {
+    moveTo(4.5f, 7.1f)
+    quadTo(4.5f, 4.8f, 6.8f, 4.8f)
+    lineTo(17.2f, 4.8f)
+    quadTo(19.5f, 4.8f, 19.5f, 7.1f)
+    lineTo(19.5f, 12.5f)
+    quadTo(19.5f, 14.8f, 17.2f, 14.8f)
+    lineTo(6.8f, 14.8f)
+    quadTo(4.5f, 14.8f, 4.5f, 12.5f)
+    close()
+    // 支架
+    moveTo(12f, 14.8f)
+    lineTo(12f, 18.4f)
+    moveTo(9.1f, 19.3f)
+    lineTo(14.9f, 19.3f)
+}
+
+/** 切换：上下两支相对的箭头。 */
+private val SwitchTabIcon: ImageVector = strokeIcon("MpSwitch") {
+    // 上行箭头（向右）
+    moveTo(4.9f, 9.1f)
+    lineTo(18.3f, 9.1f)
+    moveTo(15.6f, 6.4f)
+    lineTo(18.4f, 9.1f)
+    lineTo(15.6f, 11.8f)
+    // 下行箭头（向左）
+    moveTo(19.1f, 14.9f)
+    lineTo(5.7f, 14.9f)
+    moveTo(8.4f, 12.2f)
+    lineTo(5.6f, 14.9f)
+    lineTo(8.4f, 17.6f)
+}
+
+/** 状态卡片的对勾：加粗圆头，视觉更轻盈。 */
+private val CheckMarkIcon: ImageVector = strokeIcon("MpCheck", strokeWidth = 2.1f) {
+    moveTo(5.6f, 12.7f)
+    lineTo(9.9f, 16.9f)
+    lineTo(18.4f, 7.4f)
+}
