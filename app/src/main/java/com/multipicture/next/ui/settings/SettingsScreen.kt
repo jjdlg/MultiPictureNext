@@ -525,6 +525,13 @@ private fun SwitchTab(
                     WallpaperPrefs.KEY_ORDER,
                     WallpaperPrefs.DEFAULT_ORDER,
                 )
+                PrefDropdown(
+                    R.string.pref_shard_period,
+                    R.array.shard_period_entries,
+                    WallpaperPrefs.KEY_SHARD_PERIOD,
+                    WallpaperPrefs.DEFAULT_SHARD_PERIOD,
+                    summaries = SHARD_PERIOD_SUMMARIES,
+                )
                 PrefSwitch(
                     title = R.string.pref_double_tap,
                     key = WallpaperPrefs.KEY_DOUBLE_TAP,
@@ -571,6 +578,14 @@ private fun SwitchTab(
 }
 
 /** 与 ScreenTransition 枚举 / R.array.screen_transition_entries 一一对应。 */
+private val SHARD_PERIOD_SUMMARIES = listOf(
+    R.string.pref_shard_period_summary_off,
+    R.string.pref_shard_period_summary_30,
+    R.string.pref_shard_period_summary_60,
+    R.string.pref_shard_period_summary_180,
+    R.string.pref_shard_period_summary_360,
+)
+
 private val SCREEN_TRANSITION_SUMMARIES = listOf(
     R.string.pref_screen_transition_summary_follow,
     R.string.pref_screen_transition_summary_crossfade,

@@ -32,6 +32,18 @@ class ImageRef(
      */
     val key: String = (path ?: (docId ?: tree.toString())) + "@" + lastModified
 
+    /**
+     * 分区索引用的“位置”：File 链路是绝对路径，SAF 链路是文档 id。
+     *
+     * 两者都能在没有 `ContentResolver` 的情况下落盘并重建出等价的 [ImageRef]。
+     */
+    val indexLocation: String?
+        get() = path ?: docId
+
+    /** 是否走 SAF 树（分区索引落盘后需要原样带上 `tree` 才能重建）。 */
+    val isTreeRef: Boolean
+        get() = tree != null && docId != null
+
     fun open(context: Context): InputStream? = when {
         path != null -> FileInputStream(File(path))
         tree != null && docId != null ->
@@ -196,17 +208,25 @@ object FolderScanner {
         recursive: Boolean,
         isCancelled: () -> Boolean,
         onBatch: (List<ImageRef>) -> Unit,
+        sink: ((ImageRef) -> Unit)? = null,
     ): ScanResult {
         if (folderUri == null && folderPath == null) return ScanResult.NotConfigured
 
         val viaFile = folderPath != null && canListByFile(folderPath)
         val all = ArrayList<ImageRef>(1024)
+        var count = 0
         val batcher = Batcher(BATCH_SIZE, onBatch, isCancelled)
+        // sink 模式下不保留整库列表（分区索引就是靠这个把 42 万张的常驻内存降到几乎为零）
+        val emit: (ImageRef) -> Unit = { ref ->
+            count++
+            if (sink != null) sink(ref) else all += ref
+            batcher.add(ref)
+        }
 
         val cancelled = when {
-            viaFile -> walkByFile(folderPath!!, recursive, all, batcher)
+            viaFile -> walkByFile(folderPath!!, recursive, emit, batcher)
             folderUri != null -> {
-                if (!walkByTree(context, folderUri, recursive, all, batcher)) {
+                if (!walkByTree(context, folderUri, recursive, emit, batcher)) {
                     return ScanResult.Unreadable
                 }
                 false
@@ -216,15 +236,15 @@ object FolderScanner {
         batcher.flush()
 
         // File 链路列举失败（无权限）时退回 SAF
-        if (!cancelled && all.isEmpty() && viaFile && folderUri != null) {
-            if (!walkByTree(context, folderUri, recursive, all, batcher)) return ScanResult.Unreadable
+        if (!cancelled && count == 0 && viaFile && folderUri != null) {
+            if (!walkByTree(context, folderUri, recursive, emit, batcher)) return ScanResult.Unreadable
             batcher.flush()
-            if (all.isEmpty()) return ScanResult.Empty
-            return ScanResult.Success(sort(all, order, seed), false)
+            if (count == 0) return ScanResult.Empty
+            return ScanResult.Success(if (sink != null) emptyList() else sort(all, order, seed), false)
         }
 
-        if (all.isEmpty() && !cancelled) return ScanResult.Empty
-        return ScanResult.Success(sort(all, order, seed), viaFile)
+        if (count == 0 && !cancelled) return ScanResult.Empty
+        return ScanResult.Success(if (sink != null) emptyList() else sort(all, order, seed), viaFile)
     }
 
     private fun canListByFile(path: String): Boolean = File(path).listFiles() != null
@@ -254,7 +274,7 @@ object FolderScanner {
     private fun walkByFile(
         rootPath: String,
         recursive: Boolean,
-        out: ArrayList<ImageRef>,
+        emit: (ImageRef) -> Unit,
         batcher: Batcher,
     ): Boolean {
         val stack = ArrayDeque<File>()
@@ -272,9 +292,7 @@ object FolderScanner {
                 when {
                     f.name.startsWith(".") -> {}
                     f.isFile && isImageName(f.name) -> {
-                        val ref = ImageRef(f.name, f.lastModified(), f.absolutePath, null, null)
-                        out += ref
-                        batcher.add(ref)
+                        emit(ImageRef(f.name, f.lastModified(), f.absolutePath, null, null))
                     }
                     f.isDirectory && recursive -> stack.addLast(f)
                 }
@@ -290,7 +308,7 @@ object FolderScanner {
         context: Context,
         treeUri: Uri,
         recursive: Boolean,
-        out: ArrayList<ImageRef>,
+        emit: (ImageRef) -> Unit,
         batcher: Batcher,
     ): Boolean = try {
         val rootId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -326,9 +344,7 @@ object FolderScanner {
                         mime == DocumentsContract.Document.MIME_TYPE_DIR -> if (recursive) dirs += id
                         mime.startsWith("image/") || isImageName(name) -> {
                             val lastMod = if (c.isNull(3)) 0L else c.getLong(3)
-                            val ref = ImageRef(name, lastMod, null, treeUri, id)
-                            out += ref
-                            batcher.add(ref)
+                            emit(ImageRef(name, lastMod, null, treeUri, id))
                         }
                     }
                 }

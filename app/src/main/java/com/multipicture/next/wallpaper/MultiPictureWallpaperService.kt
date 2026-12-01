@@ -38,6 +38,7 @@ import com.multipicture.next.data.BackgroundMode
 import com.multipicture.next.data.FolderScanner
 import com.multipicture.next.data.ImageRef
 import com.multipicture.next.data.ScaleMode
+import com.multipicture.next.data.ShardIndex
 import com.multipicture.next.data.SortOrder
 import com.multipicture.next.data.ScanResult
 import com.multipicture.next.data.ScreenTransition
@@ -168,6 +169,20 @@ class MultiPictureWallpaperService : WallpaperService() {
         private var restoreKey: String? = prefs.getString(WallpaperPrefs.KEY_LAST_SHOWN_KEY, null)
         private var restoreIndex: Int = prefs.getInt(WallpaperPrefs.KEY_LAST_SHOWN_INDEX, 0)
         private var positionRestored = false
+
+        // ---- 分区索引（大图库专用：只把一个分区读进内存，按时间轮换） ----
+        /** 当前是否处于分区索引模式（false = 整库常驻内存的旧模式）。 */
+        private var shardMode = false
+        /** 当前分区号；-1 表示尚未选定。 */
+        private var currentShard = -1
+        /** 进入当前分区的时间（elapsedRealtime），用于按 [WallpaperPrefs.SHARD_PERIOD_MS] 轮换。 */
+        private var shardSince = 0L
+        /** 本轮轮转顺序（洗牌后的分区号），以及走到第几个。 */
+        private var shardOrder: List<Int> = emptyList()
+        private var shardOrderPos = 0
+        /** 分区内的洗牌袋：保证一轮之内不重样。 */
+        private var shardBag: IntArray? = null
+        private var shardBagPos = 0
 
         // ---- 自动切换计时 ----
         // 初始化为当前时间，防止 elapsed=now-0 导致首次 scheduleAutoSwitch delay=0 无限循环
@@ -648,6 +663,13 @@ class MultiPictureWallpaperService : WallpaperService() {
                 WallpaperPrefs.KEY_FOLDER_URI, WallpaperPrefs.KEY_FOLDER_PATH -> {
                     // 只有主图源路径真正变化才重新扫描主图源
                     if (old.folderUri != config.folderUri || old.folderPath != config.folderPath) {
+                        resetShardState(clearIndex = true)
+                        rescan(lock = false, resetList = true)
+                    }
+                }
+                WallpaperPrefs.KEY_SHARD_PERIOD -> {
+                    if (old.shardPeriodIndex != config.shardPeriodIndex) {
+                        resetShardState(clearIndex = false)
                         rescan(lock = false, resetList = true)
                     }
                 }
@@ -784,12 +806,17 @@ class MultiPictureWallpaperService : WallpaperService() {
             // 前进基准：有 pending 时从 pending 继续往前数，这样连点 3 次就是“前进 3 张”，
             // 而不是每次都从同一张重算（原来会出现连点却始终切不到新图的问题）。
             val cursor = if (pendingValid) pendingSwitchBase else committedBase
-            val wanted = if (pendingValid) {
+            var wanted = if (pendingValid) {
                 val cursorDisplay = currentDisplayIndex(list.size, cursor, x)
                 nextBaseIndex(list, cursor, cursorDisplay)
             } else {
                 // 优先采用预取阶段算好并已解码的那一张（保证“已解好的图”和“实际切换到的图”一致）
                 takePrefetched(list, committedBase) ?: nextBaseIndex(list, cursor, oldDisplayIdx)
+            }
+            // 分区索引 + 随机：用洗牌袋取下一张，一整轮内保证不重样（比随机下去撞更稳）
+            if (shardMode && !usingLock && config.order == SortOrder.RANDOM && list.size > 1) {
+                val bagged = takeShardBag()
+                if (bagged >= 0 && bagged != committedBase) wanted = bagged
             }
             // 兜底：算出来的目标和当前已提交的图是同一张时强行前进一张，否则会出现
             // “双击一下没反应、再点一下才切”的观感（预取队列里正好装着当前这张的时序导致）。
@@ -1032,6 +1059,8 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         private fun onFrame() {
             frameScheduled = false
+            // 分区到点：切到下一个分区（放到帧回调里做，既不需要额外 Alarm，也不阻塞绘制）
+            maybeRotateShard()
             // 省电模式：正在跑的滑动动画直接收敛到终点，不再逐帧插值
             if (animating && animationsSuspended()) {
                 shownX = animTo
@@ -1976,6 +2005,17 @@ class MultiPictureWallpaperService : WallpaperService() {
                     }
                 }
             } else {
+                // 分区索引模式：只把一个分区的图片读进内存（42 万张时从上百 MB 降到几 MB）
+                if (config.shardPeriodMs > 0L && !shardMode) {
+                    rescanShard(resetList)
+                    return
+                }
+                if (shardMode && !images.isEmpty() && !resetList) {
+                    // 已在分区模式且列表可用：静默刷新只需确认索引还在
+                    lastScanAt = SystemClock.elapsedRealtime()
+                    scheduleFrame()
+                    return
+                }
                 val gen = ++scanGen
                 val cfg = config
                 val streamToList = resetList || images.isEmpty()
@@ -2089,6 +2129,180 @@ class MultiPictureWallpaperService : WallpaperService() {
             cache.get(ref.key)?.let { return it }
             requestDecode(ref)
             return null
+        }
+
+        // ================= 分区索引（大图库：按时间轮换分区） =================
+
+        /** 分区索引最多沿用多久；超过就整库重建一次（图片新增/删除能被感知）。 */
+        private val shardIndexMaxAgeMs: Long
+            get() = 24L * 60L * 60L * 1000L
+
+        /** 清空分区运行态；[clearIndex] 为真时连磁盘索引一起删（换图源时）。 */
+        private fun resetShardState(clearIndex: Boolean) {
+            shardMode = false
+            currentShard = -1
+            shardSince = 0L
+            shardOrder = emptyList()
+            shardOrderPos = 0
+            shardBag = null
+            shardBagPos = 0
+            if (clearIndex) ShardIndex.clear(service)
+        }
+
+        /**
+         * 分区模式下的“扫描”：确保磁盘索引可用，然后只加载**一个**分区。
+         *
+         * 磁盘索引缺失或过期时先在 [scanHandler] 上做一次流式遍历（不常驻列表），
+         * 之后每次切区只是读一个文件，毫秒级完成。
+         */
+        private fun rescanShard(resetList: Boolean) {
+            val gen = ++scanGen
+            val cfg = config
+            isScanningMain = true
+            if (resetList) {
+                images.clear()
+                scan = null
+            }
+            scanHandler.post {
+                if (gen != scanGen) return@post
+                val fresh = ShardIndex.isBuilt(service) &&
+                    System.currentTimeMillis() - ShardIndex.builtAt(service) in 0 until shardIndexMaxAgeMs
+                val ready = fresh || ShardIndex.build(
+                    context = service,
+                    folderUri = cfg.folderUri,
+                    folderPath = cfg.folderPath,
+                    recursive = cfg.recursive,
+                    isCancelled = { gen != scanGen },
+                )
+                if (gen != scanGen) return@post
+                if (!ready) {
+                    // 建索引失败（无权限 / 空目录 / 被取消）：退回整库模式，绝不把壁纸停在空白
+                    Log.w(TAG, "shard index unavailable, fallback to full scan")
+                    mainHandler.post {
+                        if (gen != scanGen) return@post
+                        isScanningMain = false
+                        shardMode = false
+                        rescan(lock = false, resetList = true)
+                    }
+                    return@post
+                }
+                if (currentShard !in 0 until ShardIndex.SHARDS) {
+                    resetShardOrder()
+                    currentShard = shardOrder.firstOrNull() ?: 0
+                    shardOrderPos = 1
+                }
+                val shard = currentShard
+                val list = ShardIndex.load(service, shard, cfg.folderUri)
+                mainHandler.post {
+                    if (gen != scanGen) return@post
+                    if (list.isEmpty()) {
+                        // 这个分区刚好没有图片：换下一个分区继续找
+                        isScanningMain = false
+                        currentShard = nextShard()
+                        rescanShard(resetList = false)
+                        return@post
+                    }
+                    isScanningMain = false
+                    applyShardList(shard, list)
+                }
+            }
+        }
+
+        /** 把某个分区的列表换成当前图源，并按 key 续上上次显示的位置。 */
+        private fun applyShardList(shard: Int, list: ArrayList<ImageRef>) {
+            val previousKey = images.getOrNull(currentIndex)?.key ?: restoreKey
+            images = list
+            scan = ScanResult.Success(list, true)
+            shardMode = true
+            currentShard = shard
+            shardSince = SystemClock.elapsedRealtime()
+            shardBag = null
+            shardBagPos = 0
+            lastScanAt = SystemClock.elapsedRealtime()
+            positionRestored = true
+            currentIndex = when {
+                list.isEmpty() -> 0
+                previousKey != null -> {
+                    val found = list.indexOfFirst { it.key == previousKey }
+                    if (found >= 0) found else restoreIndex.coerceIn(0, list.lastIndex)
+                }
+                else -> restoreIndex.coerceIn(0, list.lastIndex)
+            }
+            // 列表已换：预取队列、待提交目标、分屏覆盖全部作废
+            prefetchItems.clear()
+            pendingSwitchBase = -1
+            pendingSwitchKey = null
+            pageOverrides.clear()
+            clearPendingPage()
+            scheduleFrame()
+        }
+
+        /** 洗牌得到一轮分区访问顺序；只保留真正有内容的分区。 */
+        private fun resetShardOrder() {
+            val ids = (0 until ShardIndex.SHARDS).filter { ShardIndex.hasShard(service, it) }
+            val pool = if (ids.isEmpty()) (0 until ShardIndex.SHARDS).toList() else ids
+            shardOrder = pool.shuffled(random)
+            shardOrderPos = 0
+        }
+
+        /** 取下一个分区（一轮走完自动重新洗牌，且不会连续两次落在同一分区）。 */
+        private fun nextShard(): Int {
+            if (shardOrder.isEmpty() || shardOrderPos >= shardOrder.size) resetShardOrder()
+            var next = shardOrder[shardOrderPos % shardOrder.size]
+            shardOrderPos++
+            if (next == currentShard && shardOrder.size > 1) {
+                next = shardOrder[shardOrderPos % shardOrder.size]
+                shardOrderPos++
+            }
+            return next
+        }
+
+        /** 到时间就把当前分区换成下一个，并重新映射索引（观感上等于“换一批图继续轮播”）。 */
+        private fun maybeRotateShard() {
+            if (!shardMode) return
+            val period = config.shardPeriodMs
+            if (period <= 0L) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - shardSince < period) return
+            shardSince = now
+            val target = nextShard()
+            if (target == currentShard) return
+            val cfg = config
+            scanHandler.post {
+                val list = ShardIndex.load(service, target, cfg.folderUri)
+                mainHandler.post {
+                    if (list.isEmpty()) return@post
+                    applyShardList(target, list)
+                }
+            }
+        }
+
+        /** 分区内洗牌袋：一轮之内不重复，取完自动重洗。 */
+        private fun takeShardBag(): Int {
+            val n = images.size
+            if (n <= 1) return 0
+            var bag = shardBag
+            if (bag == null || bag.size != n) {
+                bag = IntArray(n) { it }
+                for (i in n - 1 downTo 1) {
+                    val j = random.nextInt(i + 1)
+                    val t = bag[i]
+                    bag[i] = bag[j]
+                    bag[j] = t
+                }
+                shardBag = bag
+                shardBagPos = 0
+            }
+            if (shardBagPos >= bag.size) {
+                for (i in bag.size - 1 downTo 1) {
+                    val j = random.nextInt(i + 1)
+                    val t = bag[i]
+                    bag[i] = bag[j]
+                    bag[j] = t
+                }
+                shardBagPos = 0
+            }
+            return bag[shardBagPos++]
         }
 
         private fun requestDecode(ref: ImageRef) {

@@ -81,6 +81,8 @@ data class WallpaperConfig(
     val lockFolderPath: String?,
     /** 锁屏专用缩放方式；null 表示“跟随桌面”。 */
     val lockScreenScaleMode: ScaleMode?,
+    /** 分区索引的分区时长下标（对应 R.array.shard_period_entries）。 */
+    val shardPeriodIndex: Int,
     /** 切图过渡效果模式。 */
     val transitionMode: TransitionMode,
     /** 过渡动画时长（毫秒）。 */
@@ -98,6 +100,14 @@ data class WallpaperConfig(
 ) {
     /** 自动切换间隔（毫秒）；0 表示从不自动切换。 */
     val intervalMs: Long get() = WallpaperPrefs.intervalMsOf(intervalIndex)
+
+    /**
+     * 分区索引下的分区时长（毫秒）；0 表示关闭分区索引、退回「整库常驻内存」的老模式。
+     *
+     * 开启后每次只把一个分区（约 1/24 图库）读进内存，按这个时长轮换到下一个分区，
+     * 42 万张量级下常驻内存可从上百 MB 降到几 MB。
+     */
+    val shardPeriodMs: Long get() = WallpaperPrefs.shardPeriodMsOf(shardPeriodIndex)
 
     /** 锁屏实际生效的缩放方式：配置了独立项就用它，否则继承桌面。 */
     val effectiveLockScaleMode: ScaleMode get() = lockScreenScaleMode ?: scaleMode
@@ -138,6 +148,9 @@ object WallpaperPrefs {
     const val KEY_LAST_SHOWN_KEY = "last_shown_key"
     const val KEY_LAST_SHOWN_INDEX = "last_shown_index"
     const val KEY_TRANSITION = "transition_mode"
+    /** 分区索引的分区时长下标；0 = 关闭分区索引。 */
+    const val KEY_SHARD_PERIOD = "shard_period"
+
     const val KEY_TRANSITION_DURATION = "transition_duration"
     const val KEY_SCREEN_TRANSITION = "screen_transition"
     const val KEY_REFLECTION = "show_reflection"
@@ -157,6 +170,9 @@ object WallpaperPrefs {
     const val DEFAULT_LOCK_ENABLED = false
     /** 锁屏缩放方式下标；0 = 跟随桌面，1..3 = ScaleMode.entries 顺序。 */
     const val DEFAULT_LOCK_SCALE_MODE = 0
+    /** 默认 1 小时轮换分区（用户 42 万张场景的推荐值）。 */
+    const val DEFAULT_SHARD_PERIOD = 2
+
     const val DEFAULT_TRANSITION = 5         // NONE（无过渡）
     const val DEFAULT_TRANSITION_DURATION = 1 // 标准 0.6 秒
     /** 屏间过渡下标；0 = 跟手滑动，7 = 随机（对齐原版 draw.transition 默认 random）。 */
@@ -168,6 +184,11 @@ object WallpaperPrefs {
 
     /** 与 R.array.interval_entries 一一对应的切换间隔（毫秒）；最后一项 0 = 从不。 */
     val INTERVAL_MS = longArrayOf(30_000L, 60_000L, 300_000L, 900_000L, 3_600_000L, 0L)
+
+    /** 分区索引的分区时长：0=关闭、30 分钟、1 小时、3 小时、6 小时。 */
+    val SHARD_PERIOD_MS = longArrayOf(0L, 30 * 60_000L, 60 * 60_000L, 180 * 60_000L, 360 * 60_000L)
+
+    fun shardPeriodMsOf(index: Int): Long = SHARD_PERIOD_MS.getOrElse(index) { 0L }
 
     /** 与 R.array.duration_entries 一一对应的过渡动画时长（毫秒）。 */
     val TRANSITION_DURATION_MS = longArrayOf(300L, 600L, 1_200L)
@@ -217,6 +238,8 @@ object WallpaperPrefs {
         lockEnabled = prefs.getBoolean(KEY_LOCK_ENABLED, DEFAULT_LOCK_ENABLED),
         lockFolderUri = prefs.getString(KEY_LOCK_FOLDER_URI, null)?.toUri(),
         lockFolderPath = prefs.getString(KEY_LOCK_FOLDER_PATH, null),
+        shardPeriodIndex = prefs.getInt(KEY_SHARD_PERIOD, DEFAULT_SHARD_PERIOD)
+            .coerceIn(0, SHARD_PERIOD_MS.lastIndex),
         lockScreenScaleMode = lockScaleModeOf(
             prefs.getInt(KEY_LOCK_SCALE_MODE, DEFAULT_LOCK_SCALE_MODE),
         ),

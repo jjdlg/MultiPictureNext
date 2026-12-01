@@ -122,4 +122,11 @@
     <string name="folder_picker_current_summary">%1$s · %2$d 张图片</string>
     <string name="folder_picker_cancel">取消</string>
     <string name="folder_picker_select">选择此文件夹</string>
+
+    <string name="pref_shard_period">分区索引</string>
+    <string name="pref_shard_period_summary_off">整库常驻内存，适合几万张以内</string>
+    <string name="pref_shard_period_summary_30">每 30 分钟换一个分区，最省内存</string>
+    <string name="pref_shard_period_summary_60">每 1 小时换一个分区，42 万张时约 1.7 万张常驻</string>
+    <string name="pref_shard_period_summary_180">每 3 小时换一个分区</string>
+    <string name="pref_shard_period_summary_360">每 6 小时换一个分区，单区停留最久</string>
 </resources>
