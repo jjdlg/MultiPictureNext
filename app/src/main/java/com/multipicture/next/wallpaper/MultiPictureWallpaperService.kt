@@ -676,12 +676,19 @@ class MultiPictureWallpaperService : WallpaperService() {
             // 前进基准：有 pending 时从 pending 继续往前数，这样连点 3 次就是“前进 3 张”，
             // 而不是每次都从同一张重算（原来会出现连点却始终切不到新图的问题）。
             val cursor = if (pendingValid) pendingSwitchBase else committedBase
-            val targetBase = if (pendingValid) {
+            val wanted = if (pendingValid) {
                 val cursorDisplay = currentDisplayIndex(list.size, cursor, x)
                 nextBaseIndex(list, cursor, cursorDisplay)
             } else {
                 // 优先采用预取阶段算好并已解码的那一张（保证“已解好的图”和“实际切换到的图”一致）
-                takeQueuedNext(list) ?: nextBaseIndex(list, cursor, oldDisplayIdx)
+                takeQueuedNext(list, committedBase) ?: nextBaseIndex(list, cursor, oldDisplayIdx)
+            }
+            // 兜底：算出来的目标和当前已提交的图是同一张时强行前进一张，否则会出现
+            // “双击一下没反应、再点一下才切”的观感（预取队列里正好装着当前这张的时序导致）。
+            val targetBase = if (!pendingValid && list.size > 1 && wanted == committedBase) {
+                nextBaseIndex(list, committedBase, oldDisplayIdx)
+            } else {
+                wanted
             }
 
             // 已解码 → 立即提交；否则只记下目标、保持当前画面并预解码，等解码完成再提交。
@@ -701,6 +708,11 @@ class MultiPictureWallpaperService : WallpaperService() {
             if (usingLock) lockIndex = targetBase else currentIndex = targetBase
             pendingSwitchBase = -1
             pendingSwitchKey = null
+            // 预取队列若正好指向刚刚提交的这一张，就作废，避免下一次双击拿到“同一张”而空转
+            if (queuedNextBase == targetBase) {
+                queuedNextBase = -1
+                queuedNextKey = null
+            }
             beginTransition(oldPic)
         }
 
@@ -726,12 +738,15 @@ class MultiPictureWallpaperService : WallpaperService() {
         }
 
         /** 取出预取的下一张；列表已变（重扫/切换图源）时丢弃。 */
-        private fun takeQueuedNext(list: List<ImageRef>): Int? {
+        private fun takeQueuedNext(list: List<ImageRef>, currentBase: Int): Int? {
             val queued = queuedNextBase
             val key = queuedNextKey
             queuedNextBase = -1
             queuedNextKey = null
             if (queued !in list.indices || key == null) return null
+            // 队列可能是在 pending 提交前就算好的（那时“当前图”还是上一张），
+            // 如果它正好等于现在已经提交的这一张，就直接丢弃，交给 nextBaseIndex 重新算。
+            if (queued == currentBase) return null
             return if (list[queued].key == key) queued else null
         }
 
@@ -786,7 +801,10 @@ class MultiPictureWallpaperService : WallpaperService() {
             val usingLock = isLockScreen && config.lockEnabled && lockImages.isNotEmpty()
             val list = if (usingLock) lockImages else images
             if (list.size <= 1) return
-            val base = if (usingLock) lockIndex else currentIndex
+            val committed = if (usingLock) lockIndex else currentIndex
+            // 有待提交目标时从 pending 继续往前预取：否则会把“马上要变成当前”的那张又塞进队列，
+            // 下一次双击取到它时目标等于当前，看起来就是“点一下没反应”。
+            val base = if (pendingSwitchBase in list.indices) pendingSwitchBase else committed
             val x = if (systemScrolls) rawX else shownX
             val display = currentDisplayIndex(list.size, base, x)
             val next = nextBaseIndex(list, base, display)
@@ -1831,7 +1849,10 @@ class MultiPictureWallpaperService : WallpaperService() {
                     }
                 }
                 mainHandler.post {
-                    if (gen != decodeGen) return@post
+                    if (gen != decodeGen) {
+                        pending.remove(ref.key)
+                        return@post
+                    }
                     pending.remove(ref.key)
                     if (pic != null) {
                         cache.put(ref.key, pic)
