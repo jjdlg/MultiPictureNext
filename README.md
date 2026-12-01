@@ -3,6 +3,17 @@
 一个面向大图库的 **Android 多图实时壁纸（Live Wallpaper）**：把一整个文件夹（哪怕 20 万张）当作壁纸素材，
 按屏滑动、按时间自动、或双击手动切换图片，并带真高斯模糊留白、上下对称渐变倒影、锁屏独立图源与缩放的完整实现。
 
+<p align="center">
+  <img src="docs/screenshots/overview.png" width="32%" alt="概览：壁纸已启用、已索引张数、切换间隔与锁屏状态" />
+  <img src="docs/screenshots/display.png" width="32%" alt="显示与缩放：缩放方式、留白背景、方向校正、倒影、桌面滚动" />
+  <img src="docs/screenshots/switch.png" width="32%" alt="切换与锁屏：切换间隔、播放顺序、过渡效果、省电暂停" />
+</p>
+
+<p align="center">
+  <b><a href="https://github.com/jjdlg/MultiPictureNext/releases/latest">👉 下载最新 APK</a></b>
+  &nbsp;·&nbsp; 约 7.1 MB &nbsp;·&nbsp; 无广告 &nbsp;·&nbsp; 不联网 &nbsp;·&nbsp; 无需 Root
+</p>
+
 > ## 致敬与来源声明
 >
 > 本项目的**功能设计、交互逻辑与视觉思路，复刻并致敬自原项目**
