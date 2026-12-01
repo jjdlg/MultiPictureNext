@@ -252,6 +252,18 @@ class MultiPictureWallpaperService : WallpaperService() {
         /** 待提交目标的记录时间（elapsedRealtime），配合 [PENDING_TIMEOUT_MS] 做看门狗。 */
         private var pendingSince = 0L
 
+        /**
+         * 每屏一图模式下“某一屏被单独换过图”的覆盖表：page -> 图片下标。
+         *
+         * 双击只影响当前这一屏，其它屏继续按 [baseIndex] 顺延；重扫/换图源/切换缩放时会清空。
+         */
+        private val pageOverrides = HashMap<Int, Int>()
+
+        /** 单屏切图的待解码目标（哪一屏、换到哪张、key），解码完成即提交。 */
+        private var pendingPage = -1
+        private var pendingPageIndex = -1
+        private var pendingPageKey: String? = null
+
         /** 上一次真正触发切图的时间（uptimeMillis），用于双击切图的冷却窗口。 */
         private var lastSwitchTriggerAt = 0L
 
@@ -504,6 +516,10 @@ class MultiPictureWallpaperService : WallpaperService() {
                     touchDownX = event.x
                     touchDownY = event.y
                     touchMoved = false
+                    // 以“按下”判定轻点：HyperOS 桌面走触摸通道时只保证把 ACTION_DOWN 派发给
+                    // 动态壁纸，ACTION_UP / ACTION_MOVE 可能根本不来（真机实测：有白圈但永不切图）。
+                    // 按“抬起”判定就永远凑不齐两拍，所以双击改为两次“按下”之间的间隔判定。
+                    handleTap(touchTap, event.x, event.y)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (!touchMoved) {
@@ -511,16 +527,18 @@ class MultiPictureWallpaperService : WallpaperService() {
                         val dy = event.y - touchDownY
                         if (dx * dx + dy * dy > touchSlopSq) {
                             touchMoved = true
+                            // 手指在滑桌面：作废这一拍，避免“滑一下 + 点一下”被误判成双击
+                            touchTap.time = 0L
                         }
                     }
                 }
                 MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
                     touchMoved = true
+                    touchTap.time = 0L
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!touchMoved && SystemClock.uptimeMillis() - touchDownTime <= TAP_MAX_DURATION_MS) {
-                        handleTap(touchTap, event.x, event.y)
-                    }
+                    // 轻点已在 ACTION_DOWN 计入；抬起只负责清理“被拖动过”的那一拍
+                    if (touchMoved) touchTap.time = 0L
                 }
             }
         }
@@ -575,7 +593,8 @@ class MultiPictureWallpaperService : WallpaperService() {
                 // 造成“卡顿 + 画面退回第一张”。窗口大小见 [SWITCH_COOLDOWN_MS]。
                 if (now - lastSwitchTriggerAt < SWITCH_COOLDOWN_MS) return
                 lastSwitchTriggerAt = now
-                advanceImage()
+                // 每屏一图模式下只切“当前这一屏”，只需解码一张图（见 advanceCurrentPage）
+                advanceImage(onlyCurrentPage = config.perScreen)
                 drawFrame(force = true)
                 scheduleAutoSwitch()
             } else {
@@ -686,13 +705,15 @@ class MultiPictureWallpaperService : WallpaperService() {
                 var pos = x.coerceIn(0f, 1f) * (pages - 1)
                 if (!config.followScroll) pos = pos.roundToInt().toFloat()
                 val page = pos.roundToInt().coerceIn(0, pages - 1)
+                val override = pageOverrides[page]
+                if (override != null && override in 0 until listSize) return override
                 ((baseIndex + page) % listSize + listSize) % listSize
             } else {
                 baseIndex.coerceIn(0, listSize - 1)
             }
         }
 
-        private fun advanceImage() {
+        private fun advanceImage(onlyCurrentPage: Boolean = false) {
             refreshLockState()
             val usingLock = isLockScreen && config.lockEnabled && lockImages.isNotEmpty()
             val list = if (usingLock) lockImages else images
@@ -704,6 +725,13 @@ class MultiPictureWallpaperService : WallpaperService() {
             val committedBase = if (usingLock) lockIndex else currentIndex
             val oldDisplayIdx = currentDisplayIndex(list.size, committedBase, x)
             val oldPic = pictureAt(oldDisplayIdx, list) ?: lastDrawnPic
+
+            // 每屏一图模式：双击只替换“当前这一屏”的图，其它页一张都不动，
+            // 因此只需要解码 1 张，冷却时间不必再去覆盖整批预取。
+            if (onlyCurrentPage && config.perScreen && list.size > 1) {
+                advanceCurrentPage(list, x)
+                return
+            }
 
             // 上一个待提交目标是否还有效（列表没变、key 对得上、也没进失败退避）
             val pendingValid = pendingSwitchBase in list.indices &&
@@ -1090,6 +1118,93 @@ class MultiPictureWallpaperService : WallpaperService() {
          *   - `scale(fact)`                → 以屏中心为基准缩放。
          * 位置换算与缩放都在 [prepareScreenEffect] 里完成，这里只做绘制。
          */
+        /** 第 [page] 屏实际显示的图片下标：[pageOverrides] 优先，否则按基准索引顺延。 */
+        private fun pageImageIndex(list: List<ImageRef>, baseIndex: Int, page: Int): Int {
+            val n = list.size
+            if (n <= 0) return 0
+            val override = pageOverrides[page]
+            if (override != null && override in list.indices) return override
+            return ((baseIndex + page) % n + n) % n
+        }
+
+        /** 单屏模式下的“下一张”：顺序模式顺延，随机模式避开当前这张与最近历史。 */
+        private fun nextPageIndex(list: List<ImageRef>, current: Int): Int {
+            val n = list.size
+            if (n <= 1) return current
+            if (config.order != SortOrder.RANDOM) return (current + 1) % n
+            var candidate = current
+            for (attempt in 0 until MAX_RANDOM_ATTEMPTS) {
+                candidate = random.nextInt(n)
+                val key = list[candidate].key
+                if (candidate != current && key !in recentRandomKeys) {
+                    rememberRandom(key)
+                    return candidate
+                }
+            }
+            for (step in 1..n) {
+                val idx = (current + step) % n
+                val key = list[idx].key
+                if (idx != current && key !in recentRandomKeys) {
+                    rememberRandom(key)
+                    return idx
+                }
+            }
+            return if (candidate == current) (current + 1) % n else candidate
+        }
+
+        /**
+         * 每屏一图模式下的单屏切图：只替换手指所在这一屏的图。
+         *
+         * 目标图已解码就直接换；没解码好则记下待提交目标、只解码这一张，画面保持原样。
+         */
+        private fun advanceCurrentPage(list: List<ImageRef>, x: Float) {
+            val n = list.size
+            if (n <= 1) return
+            val pages = WallpaperGeometry.pageCount(xStep)
+            var pos = x.coerceIn(0f, 1f) * (pages - 1)
+            if (!config.followScroll) pos = pos.roundToInt().toFloat()
+            val page = pos.roundToInt().coerceIn(0, pages - 1)
+            val current = pageImageIndex(list, currentIndex, page)
+            val target = nextPageIndex(list, current)
+            if (target == current) return
+            val ref = list[target]
+            if (cache.get(ref.key) != null) {
+                pageOverrides[page] = target
+                clearPendingPage()
+                drawFrame(force = true)
+            } else {
+                pendingPage = page
+                pendingPageIndex = target
+                pendingPageKey = ref.key
+                pictureAt(target, list)
+                scheduleFrame()
+            }
+            scheduleAutoSwitch()
+        }
+
+        private fun clearPendingPage() {
+            pendingPage = -1
+            pendingPageIndex = -1
+            pendingPageKey = null
+        }
+
+        /** 单屏切图的目标解码完成：落到覆盖表并立即重绘。 */
+        private fun resolvePendingPage() {
+            val key = pendingPageKey ?: return
+            val page = pendingPage
+            val index = pendingPageIndex
+            val usingLock = isLockScreen && config.lockEnabled && lockImages.isNotEmpty()
+            val list = if (usingLock) lockImages else images
+            val pages = WallpaperGeometry.pageCount(xStep)
+            if (list.none { it.key == key } || page !in 0 until pages || index !in list.indices) {
+                clearPendingPage()
+                return
+            }
+            pageOverrides[page] = index
+            clearPendingPage()
+            drawFrame(force = true)
+        }
+
         private fun drawPerScreen(canvas: Canvas, x: Float, list: List<ImageRef>, baseIndex: Int) {
             val pages = WallpaperGeometry.pageCount(xStep)
             val n = list.size
@@ -1105,7 +1220,7 @@ class MultiPictureWallpaperService : WallpaperService() {
             for (i in first..last) {
                 // 不可见的屏（交叉淡入的远端、缩放归零等）直接跳过，省一次绘制
                 if (!prepareScreenEffect(transition, i - pos, 0f, vw, vh)) continue
-                val idx = ((baseIndex + i) % n + n) % n
+                val idx = pageImageIndex(list, baseIndex, i)
                 val decoded = pictureAt(idx, list)
                 if (i == current) {
                     // 当前这一屏的新图还没解码好时沿用上一帧，避免滑动途中整屏闪黑
@@ -1119,7 +1234,7 @@ class MultiPictureWallpaperService : WallpaperService() {
             // 预取相邻页，避免真正滑过去时才开始解码
             for (i in (first - 1)..(last + 1)) {
                 if (i in 0 until pages) {
-                    val idx = ((baseIndex + i) % n + n) % n
+                    val idx = pageImageIndex(list, baseIndex, i)
                     pictureAt(idx, list)
                 }
             }
@@ -1790,6 +1905,8 @@ class MultiPictureWallpaperService : WallpaperService() {
                         prefetchItems.clear()
                         pendingSwitchBase = -1
                         pendingSwitchKey = null
+                        pageOverrides.clear()
+                        clearPendingPage()
                         scheduleFrame()
                     }
                 }
@@ -1859,6 +1976,8 @@ class MultiPictureWallpaperService : WallpaperService() {
                         prefetchItems.clear()
                         pendingSwitchBase = -1
                         pendingSwitchKey = null
+                        pageOverrides.clear()
+                        clearPendingPage()
                         scheduleFrame()
                     }
                 }
@@ -1880,6 +1999,8 @@ class MultiPictureWallpaperService : WallpaperService() {
             prefetchItems.clear()
             pendingSwitchBase = -1
             pendingSwitchKey = null
+            pageOverrides.clear()
+            clearPendingPage()
             // 注意：这里**不再**把 lastDrawnPic 置空。
             // 缩放方式/视口变化后旧 Bitmap 依然可画，留着它可以让画面继续显示上一张，
             // 等新尺寸的图解码好再替换；直接置空会让过渡帧找不到兜底图，表现为黑屏一闪。
@@ -1943,6 +2064,8 @@ class MultiPictureWallpaperService : WallpaperService() {
                         cache.put(ref.key, pic)
                         // 这张正是双击/定时切图等待的目标：解码一好就提交，画面全程停在上一张
                         if (pendingSwitchKey == ref.key) resolvePendingSwitch()
+                        // 单屏切图（每屏一图模式）的解码完成回调
+                        if (pendingPageKey == ref.key) resolvePendingPage()
                         scheduleFrame()
                     } else {
                         failed[ref.key] = SystemClock.elapsedRealtime()
@@ -1951,6 +2074,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                             pendingSwitchBase = -1
                             pendingSwitchKey = null
                         }
+                        if (pendingPageKey == ref.key) clearPendingPage()
                         scheduleFrame()
                     }
                 }
@@ -2024,7 +2148,7 @@ class MultiPictureWallpaperService : WallpaperService() {
          * 造成“卡顿一下、画面却还停在上一张甚至退回第一张”的观感。
          * 觉得切换太“粘”可以调小（如 350），太容易连切就调大（如 500）。
          */
-        const val SWITCH_COOLDOWN_MS = 3_000L
+        const val SWITCH_COOLDOWN_MS = 1_200L
 
         /** 预取队列长度：始终把后面这几张提前解码好，切图时直接落图。 */
         const val PREFETCH_AHEAD = 3
