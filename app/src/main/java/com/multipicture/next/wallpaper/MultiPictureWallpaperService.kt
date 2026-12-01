@@ -268,6 +268,22 @@ class MultiPictureWallpaperService : WallpaperService() {
         // 背景压暗：真模糊底图 + 20% 暗色，既保证留白处有质感又不至于压死模糊纹理
         private val dimPaint = Paint().apply { color = 0x33000000 }
         private val messageBgPaint = Paint()
+
+        // ---- 触摸诊断标记 ----
+        // 用于判断桌面到底有没有把轻点事件送到动态壁纸：收到事件就在落点画一个会消退的圆环。
+        // 触摸通道画白色圆环，onCommand(COMMAND_TAP) 通道画橙色圆环。
+        private var tapMarkUntil = 0L
+        private var tapMarkX = 0f
+        private var tapMarkY = 0f
+        private var tapMarkIsCommand = false
+        private val tapMarkFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(60, 255, 255, 255)
+        }
+        private val tapMarkRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+            color = Color.argb(220, 255, 255, 255)
+        }
         private val reflectPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
         /**
@@ -480,6 +496,7 @@ class MultiPictureWallpaperService : WallpaperService() {
             if (!config.doubleTap) return
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    markTap(event.x, event.y, false)
                     touchDownTime = SystemClock.uptimeMillis()
                     touchDownX = event.x
                     touchDownY = event.y
@@ -513,10 +530,26 @@ class MultiPictureWallpaperService : WallpaperService() {
             extras: android.os.Bundle?,
             resultRequested: Boolean
         ): android.os.Bundle? {
+            if (action == WallpaperManager.COMMAND_TAP) {
+                // 部分桌面的 COMMAND_TAP 只带 x=0/y=0，落到屏幕中央以便肉眼确认
+                val mx = if (x > 0) x.toFloat() else surfaceW / 2f
+                val my = if (y > 0) y.toFloat() else surfaceH / 2f
+                markTap(mx, my, true)
+            }
             if (action == WallpaperManager.COMMAND_TAP && config.doubleTap) {
                 handleTap(commandTap, x.toFloat(), y.toFloat())
             }
             return super.onCommand(action, x, y, z, extras, resultRequested)
+        }
+
+        /** 记录一次“收到了轻点”，用于在画面上闪一个指示圆环（诊断用）。 */
+        private fun markTap(x: Float, y: Float, fromCommand: Boolean) {
+            tapMarkUntil = SystemClock.uptimeMillis() + 1_200L
+            tapMarkX = x
+            tapMarkY = y
+            tapMarkIsCommand = fromCommand
+            scheduleFrame()
+            mainHandler.postDelayed({ scheduleFrame() }, 1_300L)
         }
 
         private fun handleTap(state: TapState, x: Float, y: Float) {
@@ -990,6 +1023,26 @@ class MultiPictureWallpaperService : WallpaperService() {
                     drawPanorama(canvas, x, useList, activeIndex)
                 }
             }
+            drawTapMark(canvas)
+        }
+
+        private fun drawTapMark(canvas: Canvas) {
+            val left = tapMarkUntil - SystemClock.uptimeMillis()
+            if (left <= 0L) return
+            // 半径随剩余时间收缩，肉眼能看出“刚点过”
+            val progress = (left / 1_200f).coerceIn(0f, 1f)
+            val radius = 34f + 26f * progress
+            if (tapMarkIsCommand) {
+                tapMarkRingPaint.color = Color.argb((210 * progress).toInt(), 255, 176, 64)
+                tapMarkFillPaint.color = Color.argb((60 * progress).toInt(), 255, 176, 64)
+            } else {
+                tapMarkRingPaint.color = Color.argb((210 * progress).toInt(), 255, 255, 255)
+                tapMarkFillPaint.color = Color.argb((60 * progress).toInt(), 255, 255, 255)
+            }
+            canvas.drawCircle(tapMarkX, tapMarkY, radius, tapMarkFillPaint)
+            canvas.drawCircle(tapMarkX, tapMarkY, radius, tapMarkRingPaint)
+            // 还在显示期内就安排下一帧，让圆环平滑消退
+            scheduleFrame()
         }
 
         private fun drawPanorama(canvas: Canvas, x: Float, list: List<ImageRef>, index: Int) {
