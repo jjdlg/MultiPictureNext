@@ -50,11 +50,16 @@
 | 壁纸窗口修正 | 修正部分 HyperOS / MIUI 机型把竖图横向拉宽的 Surface 尺寸问题 |
 
 **真高斯模糊**（不是把缩略图放大）：先下采样到长边 320px，Android 12+ 走
-`RenderEffect.createBlurEffect` + `HardwareRenderer` 的硬件模糊，Android 8–11 回退到自研的三次迭代盒式模糊；
+`RenderEffect.createBlurEffect` + `HardwareRenderer` 的硬件模糊，Android 8 至 11 回退到自研的三次迭代盒式模糊；
 结果随解码结果缓存复用，`onDraw` 阶段零额外计算。
 
 **倒影**：以图片真实底边 / 顶边为镜面轴做 `postScale(1f, -1f, 0f, axisY)` 镜像，再用 `PorterDuff.Mode.DST_IN`
 叠加自上而下的 `LinearGradient` 遮罩；边界按像素取整并对羽化端外扩，避免 `saveLayer` 取整产生的横线。
+
+**倒影随主图同步过渡**：倒影不是画完主图后再补一笔，而是与主图共用同一套变换与透明度——
+切换动画进行时 `FADE` / `ZOOM` 按 `1 - t` / `t` 同步淡出淡入，`FLIP` 前半程 `1 - 2t`、后半程 `2t - 1`，
+`SLIDE` 则跟随主图一起平移；`perScreen` 下倒影直接复用该屏的位移/缩放/裁剪矩阵，与主图处于同一变换空间。
+因此主图尚未就位时倒影不会提前出现，主图淡入时倒影同步浮现，不会滞后“蹦出来”。
 
 ### 交互
 
@@ -234,6 +239,8 @@ app/src/main/java/com/multipicture/next/
 - **屏间过渡**：以「屏位差 `dx`」为唯一驱动量，逐屏套用与上游一致的公式（跟手位移、交叉淡入、缩放、擦除裁剪、卡片位移），
   随机模式用「进入两屏之间」的上升沿轮换效果；省电暂停或关闭跟随滑动时自动降级为直接定位。
 - **绘制零分配**：`Paint` / `Matrix` / `RectF` / 渐变对象全部常驻复用，渐变色仅在几何或浓度变化时重建。
+- **倒影同步**：倒影复用主图的 `Paint` / `Matrix` 与过渡进度 `t`（`drawReflection(..., alpha)` → `saveLayer` 的图层 alpha），
+  切换动画、屏间过渡、留白模式下的位移与缩放都与主图同帧发生，不额外增加一次解码或一次图层分配。
 - **生命周期安全**：`Surface` 重建、可见性变化、配置变更都会重新注册解码视口并恢复定时器；`onDestroy` 注销广播与监听器。
 
 ---
@@ -243,7 +250,7 @@ app/src/main/java/com/multipicture/next/
 | 权限 | 用途 |
 | --- | --- |
 | `READ_MEDIA_IMAGES` | Android 13+ 读取图片媒体 |
-| `READ_EXTERNAL_STORAGE`（≤ API 32） | Android 8–12 读取图片 |
+| `READ_EXTERNAL_STORAGE`（API 32 及以下） | Android 8 至 12 读取图片 |
 | `MANAGE_EXTERNAL_STORAGE` | Android 11+ 可选，按原路径读取用户指定文件夹 |
 
 应用不会上传、复制或收集任何图片。
