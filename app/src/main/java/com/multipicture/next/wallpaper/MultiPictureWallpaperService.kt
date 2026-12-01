@@ -83,6 +83,9 @@ class MultiPictureWallpaperService : WallpaperService() {
     /** 双击判定状态：记录上一次轻点的时间与坐标（触摸通道与 onCommand 通道各自独立）。 */
     private class TapState(var time: Long = 0L, var x: Float = 0f, var y: Float = 0f)
 
+    /** 预取队列里的一项：基准索引 + 当时的 key（key 用于识别图库是否已被重扫替换）。 */
+    private class PrefetchItem(val base: Int, val key: String)
+
     /**
      * 一条倒影带（顶部或底部）的 [PorterDuff.Mode.DST_IN] 渐变缓存。
      *
@@ -233,8 +236,8 @@ class MultiPictureWallpaperService : WallpaperService() {
          * 预取队列：定时切图/双击切图前就提前算好并解码“下一张”。
          * 20 万级图库单张大图解码可能几百毫秒，等切换那一刻才解码，观感上就是“没切 / 卡住”。
          */
-        private var queuedNextBase = -1
-        private var queuedNextKey: String? = null
+        /** 已经算好并开始解码的后续图片（最多 [PREFETCH_AHEAD] 张），切图时直接取队首。 */
+        private val prefetchItems = ArrayDeque<PrefetchItem>()
 
         /**
          * 待提交的下一张（基准索引 + key）。
@@ -721,7 +724,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                 nextBaseIndex(list, cursor, cursorDisplay)
             } else {
                 // 优先采用预取阶段算好并已解码的那一张（保证“已解好的图”和“实际切换到的图”一致）
-                takeQueuedNext(list, committedBase) ?: nextBaseIndex(list, cursor, oldDisplayIdx)
+                takePrefetched(list, committedBase) ?: nextBaseIndex(list, cursor, oldDisplayIdx)
             }
             // 兜底：算出来的目标和当前已提交的图是同一张时强行前进一张，否则会出现
             // “双击一下没反应、再点一下才切”的观感（预取队列里正好装着当前这张的时序导致）。
@@ -749,11 +752,6 @@ class MultiPictureWallpaperService : WallpaperService() {
             if (usingLock) lockIndex = targetBase else currentIndex = targetBase
             pendingSwitchBase = -1
             pendingSwitchKey = null
-            // 预取队列若正好指向刚刚提交的这一张，就作废，避免下一次双击拿到“同一张”而空转
-            if (queuedNextBase == targetBase) {
-                queuedNextBase = -1
-                queuedNextKey = null
-            }
             beginTransition(oldPic)
         }
 
@@ -779,16 +777,17 @@ class MultiPictureWallpaperService : WallpaperService() {
         }
 
         /** 取出预取的下一张；列表已变（重扫/切换图源）时丢弃。 */
-        private fun takeQueuedNext(list: List<ImageRef>, currentBase: Int): Int? {
-            val queued = queuedNextBase
-            val key = queuedNextKey
-            queuedNextBase = -1
-            queuedNextKey = null
-            if (queued !in list.indices || key == null) return null
-            // 队列可能是在 pending 提交前就算好的（那时“当前图”还是上一张），
-            // 如果它正好等于现在已经提交的这一张，就直接丢弃，交给 nextBaseIndex 重新算。
-            if (queued == currentBase) return null
-            return if (list[queued].key == key) queued else null
+        private fun takePrefetched(list: List<ImageRef>, currentBase: Int): Int? {
+            while (prefetchItems.isNotEmpty()) {
+                val item = prefetchItems.removeFirst()
+                if (item.base !in list.indices) continue
+                // 图库被重扫/替换后 key 会对不上，这一项直接丢弃
+                if (list[item.base].key != item.key) continue
+                // 队列可能是在上次提交前算好的：等于当前这张就跳过，避免“切到同一张”空转
+                if (item.base == currentBase) continue
+                return item.base
+            }
+            return null
         }
 
         /**
@@ -841,18 +840,41 @@ class MultiPictureWallpaperService : WallpaperService() {
         private fun prefetchNext() {
             val usingLock = isLockScreen && config.lockEnabled && lockImages.isNotEmpty()
             val list = if (usingLock) lockImages else images
-            if (list.size <= 1) return
-            val committed = if (usingLock) lockIndex else currentIndex
-            // 有待提交目标时从 pending 继续往前预取：否则会把“马上要变成当前”的那张又塞进队列，
-            // 下一次双击取到它时目标等于当前，看起来就是“点一下没反应”。
-            val base = if (pendingSwitchBase in list.indices) pendingSwitchBase else committed
+            if (list.size <= 1) {
+                prefetchItems.clear()
+                return
+            }
+            // 有待提交目标时从它继续往前排，否则从当前这张往后排
+            val startBase = if (pendingSwitchBase in list.indices) {
+                pendingSwitchBase
+            } else if (usingLock) {
+                lockIndex
+            } else {
+                currentIndex
+            }
+            refillPrefetch(list, startBase)
+        }
+
+        /**
+         * 把预取队列补满到 [PREFETCH_AHEAD] 张。
+         *
+         * 每张都会触发一次解码（走 [pictureAt]，命中缓存则不重复解码）；队列里已经排过的索引不再重复排队，
+         * 因此连续双击时后面几张大概率已经在缓存里，切图是“立刻落图”而不是“先黑一下再出来”。
+         */
+        private fun refillPrefetch(list: List<ImageRef>, startBase: Int) {
+            while (prefetchItems.size > PREFETCH_AHEAD) prefetchItems.removeLast()
             val x = if (systemScrolls) rawX else shownX
-            val display = currentDisplayIndex(list.size, base, x)
-            val next = nextBaseIndex(list, base, display)
-            queuedNextBase = next
-            queuedNextKey = list[next].key
-            // 按显示索引预解码（perScreen 下基准索引与显示索引不同）
-            pictureAt(currentDisplayIndex(list.size, next, x), list)
+            var cursor = prefetchItems.lastOrNull()?.base ?: startBase
+            var guard = 0
+            while (prefetchItems.size < PREFETCH_AHEAD && guard++ < PREFETCH_AHEAD * 4) {
+                val display = currentDisplayIndex(list.size, cursor, x)
+                val next = nextBaseIndex(list, cursor, display)
+                if (next == startBase || prefetchItems.any { it.base == next }) break
+                prefetchItems.addLast(PrefetchItem(next, list[next].key))
+                // 按显示索引预解码（perScreen 下基准索引与显示索引不同）
+                pictureAt(currentDisplayIndex(list.size, next, x), list)
+                cursor = next
+            }
         }
 
         /**
@@ -1765,8 +1787,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                             lockIndex = 0
                         }
                         // 列表已换，预取队列与待提交目标一起作废（索引已重映射，旧目标不再可信）
-                        queuedNextBase = -1
-                        queuedNextKey = null
+                        prefetchItems.clear()
                         pendingSwitchBase = -1
                         pendingSwitchKey = null
                         scheduleFrame()
@@ -1835,8 +1856,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                             currentIndex = 0
                         }
                         // 列表已换，预取队列与待提交目标一起作废（索引已重映射，旧目标不再可信）
-                        queuedNextBase = -1
-                        queuedNextKey = null
+                        prefetchItems.clear()
                         pendingSwitchBase = -1
                         pendingSwitchKey = null
                         scheduleFrame()
@@ -1857,8 +1877,7 @@ class MultiPictureWallpaperService : WallpaperService() {
             cache.evictAll()
             pending.clear()
             failed.clear()
-            queuedNextBase = -1
-            queuedNextKey = null
+            prefetchItems.clear()
             pendingSwitchBase = -1
             pendingSwitchKey = null
             // 注意：这里**不再**把 lastDrawnPic 置空。
@@ -2005,7 +2024,10 @@ class MultiPictureWallpaperService : WallpaperService() {
          * 造成“卡顿一下、画面却还停在上一张甚至退回第一张”的观感。
          * 觉得切换太“粘”可以调小（如 350），太容易连切就调大（如 500）。
          */
-        const val SWITCH_COOLDOWN_MS = 420L
+        const val SWITCH_COOLDOWN_MS = 3_000L
+
+        /** 预取队列长度：始终把后面这几张提前解码好，切图时直接落图。 */
+        const val PREFETCH_AHEAD = 3
 
         /** 待提交目标最多等待多久（ms）：超时视为解码异常，直接放弃，避免双击彻底失效。 */
         const val PENDING_TIMEOUT_MS = 3_000L
