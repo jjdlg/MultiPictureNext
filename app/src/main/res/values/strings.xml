@@ -51,7 +51,7 @@
     <string name="pref_screen_transition_summary_random">每次翻页轮转取一种</string>
 
     <!-- 显示与缩放 -->
-    <string name="group_display">显示与缩放</string>
+    <string name="group_display">画面</string>
     <string name="pref_scale_mode">缩放方式</string>
     <string name="pref_scale_mode_summary_crop">等比放大铺满屏幕，不留空白</string>
     <string name="pref_scale_mode_summary_fit">完整显示整张图片，多余留白</string>

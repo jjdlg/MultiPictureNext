@@ -14,6 +14,11 @@
   &nbsp;·&nbsp; 约 7.1 MB &nbsp;·&nbsp; 无广告 &nbsp;·&nbsp; 不联网 &nbsp;·&nbsp; 无需 Root
 </p>
 
+<p align="center">
+  <sub>Turn an entire photo folder into a live wallpaper — 200k-image streaming index, per-screen pages,
+  screen-to-screen transitions, real gaussian blur letterbox and symmetric gradient reflections.</sub>
+</p>
+
 > ## 致敬与来源声明
 >
 > 本项目的**功能设计、交互逻辑与视觉思路，复刻并致敬自原项目**
@@ -38,6 +43,23 @@
 
 ---
 
+## 目录
+
+- [致敬与来源声明](#致敬与来源声明)
+- [项目协作分工](#项目协作分工)
+- [特性](#特性)
+- [技术栈](#技术栈)
+- [下载安装（普通用户）](#下载安装普通用户)
+- [使用步骤](#使用步骤)
+- [常见问题（FAQ）](#常见问题faq)
+- [权限说明](#权限说明)
+- [本地构建](#本地构建)
+- [项目结构](#项目结构)
+- [实现要点](#实现要点)
+- [已知限制](#已知限制)
+- [致谢](#致谢)
+- [许可证](#许可证)
+
 ## 特性
 
 ### 图库与加载
@@ -56,8 +78,8 @@
 | 倒影 | **上下双向对称**、越远越淡的渐变倒影，可调高度比例与浓度 |
 | 每屏不同图 | `perScreen`：一屏一张，滑动即换图 |
 | 跟随桌面滑动 | 单图模式：图片随桌面视差平移，可关闭 |
-| 屏间过渡 | 跟手滑动 / 交叉淡入 / 淡出淡入 / 缩放进出 / 缩放滑动 / 擦除 / 卡片 / 随机 |
-| 切换动画 | 淡入淡出 / 滑动 / 缩放 / 翻转 / 随机 / 无，并可选 0.3s / 0.6s / 1.2s |
+| 屏间过渡 | 6 种特效（交叉淡入 / 淡出淡入 / 缩放进出 / 缩放滑动 / 擦除 / 卡片）+ 跟手滑动、随机轮换 |
+| 切换动画 | 4 种特效（淡入淡出 / 滑动 / 缩放 / 翻转）+ 随机、无，时长可选 0.3s / 0.6s / 1.2s |
 | 壁纸窗口修正 | 修正部分 HyperOS / MIUI 机型把竖图横向拉宽的 Surface 尺寸问题 |
 
 **真高斯模糊**（不是把缩略图放大）：先下采样到长边 320px，Android 12+ 走
@@ -107,7 +129,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 最新版本 | `v0.1.0`（`versionCode 1`） |
+| 最新版本 | `v0.1.1`（`versionCode 2`，约 7.1 MB） |
 | 包名 | `com.multipicture.next` |
 | 安装要求 | Android 8.0 及以上（`minSdk 26`），无 CPU 架构限制 |
 | 签名 | 项目正式证书，V1 / V2 / V3 全签名，可覆盖升级 |
@@ -117,6 +139,59 @@ adb install -r app-release.apk
 ```
 
 安装后打开应用授予媒体权限，选择图片文件夹，再点「应用壁纸」即可（详见下方[使用步骤](#使用步骤)）。
+
+---
+
+## 使用步骤
+
+1. 首次启动授予存储权限：
+   - Android 11+ 推荐「所有文件访问」（可按原路径直接读取任意文件夹，不复制原图）；
+   - 或退化为「照片和视频」媒体权限（仅图片）。
+2. 在「概览 → 图片来源」中选择图片文件夹，可开启「包含子文件夹」。
+3. 在「显示」页调整缩放方式、留白背景、倒影、每屏不同图与跟随滑动。
+4. 在「切换」页设置切换间隔、排序、双击切图、切换动画、屏间过渡，以及锁屏独立图源 / 缩放 / 省电策略。
+5. 点击「应用壁纸」完成启用。
+
+---
+
+## 常见问题（FAQ）
+
+**装好后壁纸没有变化？**
+先在系统「壁纸与个性化 → 动态壁纸」里选中「多图动态壁纸」，或在应用内点「应用壁纸」并在系统弹窗中选择
+「主屏幕」或「主屏幕和锁屏」；部分机型需要重新设置一次才会真正绑定。
+
+**点「应用壁纸」打不开选择器？**
+应用按「系统 Live Wallpaper 选择器 → 标准动态壁纸 Intent → 壁纸选择器 → 静态壁纸设置」四级降级，
+若四级都不可用，请从系统设置进入动态壁纸列表手动选择。
+
+**双击桌面没有切换图片？**
+确认「切换」页的「双击切换下一张」已开启，且在桌面**空白处**双击（桌面图标、文件夹区域的事件不会传给壁纸）。
+连续双击有约 420ms 冷却，避免解码任务堆积。
+
+**锁屏和桌面显示不同图片？**
+在「切换 → 锁屏与省电」中开启「锁屏使用独立图源」，并单独选择锁屏文件夹与锁屏缩放方式；不开启时锁屏与桌面共用同一图源。
+
+**很耗电吗？**
+默认开启「省电模式下暂停动画」：系统进入省电模式后自动跳过过渡与滑动插值。解码均按屏幕尺寸降采样，
+不使用 RenderScript，也不常驻大图。
+
+**卸载后壁纸还残留？**
+先在系统里把壁纸切换为静态壁纸或其它动态壁纸，再卸载应用。
+
+**图片会被上传或复制吗？**
+不会。应用不申请网络权限，图片只在本机按需解码绘制。
+
+---
+
+## 权限说明
+
+| 权限 | 用途 |
+| --- | --- |
+| `READ_MEDIA_IMAGES` | Android 13+ 读取图片媒体 |
+| `READ_EXTERNAL_STORAGE`（API 32 及以下） | Android 8 至 12 读取图片 |
+| `MANAGE_EXTERNAL_STORAGE` | Android 11+ 可选，按原路径读取用户指定文件夹 |
+
+应用不会上传、复制或收集任何图片。
 
 ---
 
@@ -137,12 +212,16 @@ sdk.dir=C\:\\Users\\<你的用户名>\\AppData\\Local\\Android\\Sdk
 
 ### 2. 编译
 
-```bash
-# Windows（cmd / PowerShell）
+Windows（cmd / PowerShell）：
+
+```bat
 set JAVA_HOME=C:\path\to\jdk-17
 gradlew.bat assembleDebug --console=plain
+```
 
-# macOS / Linux
+macOS / Linux：
+
+```bash
 export JAVA_HOME=/path/to/jdk-17
 ./gradlew assembleDebug --console=plain
 ```
@@ -151,11 +230,15 @@ export JAVA_HOME=/path/to/jdk-17
 
 ### 3. 构建正式包（Release）
 
-```bash
-# Windows
-gradlew.bat clean assembleRelease --console=plain
+Windows：
 
-# macOS / Linux
+```bat
+gradlew.bat clean assembleRelease --console=plain
+```
+
+macOS / Linux：
+
+```bash
 ./gradlew clean assembleRelease --console=plain
 ```
 
@@ -207,22 +290,13 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 ---
 
-## 使用步骤
-
-1. 首次启动授予存储权限：
-   - Android 11+ 推荐「所有文件访问」（可按原路径直接读取任意文件夹，不复制原图）；
-   - 或退化为「照片和视频」媒体权限（仅图片）。
-2. 在「概览 → 图片来源」中选择图片文件夹，可开启「包含子文件夹」。
-3. 在「显示」页调整缩放方式、留白背景、倒影、每屏不同图与跟随滑动。
-4. 在「切换」页设置切换间隔、排序、双击切图、切换动画、屏间过渡，以及锁屏独立图源 / 缩放 / 省电策略。
-5. 点击「应用壁纸」完成启用。
-
----
-
 ## 项目结构
 
 ```text
-app/src/main/java/com/multipicture/next/
+MultiPictureNext/
+├── app/
+│   ├── build.gradle.kts                # 模块构建脚本（含可选 release 签名探测）
+│   └── src/main/java/com/multipicture/next/
 ├── MainActivity.kt                     # 单一 Activity，Edge-to-Edge + Compose 入口
 ├── data/
 │   ├── FolderScanner.kt                # 流式目录扫描（scanStreaming / countStreaming）
@@ -239,6 +313,12 @@ app/src/main/java/com/multipicture/next/
     ├── MultiPictureWallpaperService.kt # 壁纸服务：扫描/解码调度、绘制、过渡、倒影、省电、双击
     ├── BitmapLoader.kt                 # 降采样解码 + ImageBlur（真高斯模糊）
     └── WallpaperGeometry.kt            # 缩放系数、可见视口、每屏页数等几何计算
+├── build.gradle.kts                    # 根构建脚本
+├── settings.gradle.kts                 # 模块声明
+├── gradle/                             # Wrapper 与版本目录
+├── docs/screenshots/                   # 本文中的三张界面截图
+├── LICENSE / NOTICE.md / README.md
+└── keystore.properties（本地，不入库）# release 签名配置
 ```
 
 ---
@@ -253,18 +333,6 @@ app/src/main/java/com/multipicture/next/
 - **倒影同步**：倒影复用主图的 `Paint` / `Matrix` 与过渡进度 `t`（`drawReflection(..., alpha)` → `saveLayer` 的图层 alpha），
   切换动画、屏间过渡、留白模式下的位移与缩放都与主图同帧发生，不额外增加一次解码或一次图层分配。
 - **生命周期安全**：`Surface` 重建、可见性变化、配置变更都会重新注册解码视口并恢复定时器；`onDestroy` 注销广播与监听器。
-
----
-
-## 权限说明
-
-| 权限 | 用途 |
-| --- | --- |
-| `READ_MEDIA_IMAGES` | Android 13+ 读取图片媒体 |
-| `READ_EXTERNAL_STORAGE`（API 32 及以下） | Android 8 至 12 读取图片 |
-| `MANAGE_EXTERNAL_STORAGE` | Android 11+ 可选，按原路径读取用户指定文件夹 |
-
-应用不会上传、复制或收集任何图片。
 
 ---
 
@@ -289,3 +357,10 @@ app/src/main/java/com/multipicture/next/
 [Unlicense](./LICENSE)（公有领域）。上游原始项目同为 public domain，本项目据此以相同方式发布。
 
 完整的来源说明与署名列在 [NOTICE.md](./NOTICE.md)。
+
+---
+
+<p align="center">
+  如果这个项目对你有用，欢迎在 <a href="https://github.com/jjdlg/MultiPictureNext">GitHub</a> 点一个 ⭐ Star，
+  或到 <a href="https://github.com/jjdlg/MultiPictureNext/issues">Issues</a> 反馈问题。
+</p>

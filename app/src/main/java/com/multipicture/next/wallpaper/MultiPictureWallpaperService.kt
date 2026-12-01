@@ -235,6 +235,20 @@ class MultiPictureWallpaperService : WallpaperService() {
          */
         private var queuedNextBase = -1
         private var queuedNextKey: String? = null
+
+        /**
+         * 待提交的下一张（基准索引 + key）。
+         *
+         * 双击/定时切图时如果目标图还没解码好，**不移动可见索引**：画面继续显示当前这张，
+         * 等解码线程把目标图解好再一次性提交（[resolvePendingSwitch]）。
+         * 这样连续快速双击也不会出现「索引一路跳、画面却停在/退回第一张」的观感。
+         */
+        private var pendingSwitchBase = -1
+        private var pendingSwitchKey: String? = null
+
+        /** 上一次真正触发切图的时间（uptimeMillis），用于双击切图的冷却窗口。 */
+        private var lastSwitchTriggerAt = 0L
+
         private val cache = object : LruCache<String, DecodedPicture>(cacheBudgetBytes()) {
             override fun sizeOf(key: String, value: DecodedPicture): Int = value.byteCount
         }
@@ -515,6 +529,10 @@ class MultiPictureWallpaperService : WallpaperService() {
                 lastDoubleTapAt = now
                 touchTap.time = 0L
                 commandTap.time = 0L
+                // 切图冷却：短时间内连续双击只响应第一次，避免把一串解码任务堆到解码线程上
+                // 造成“卡顿 + 画面退回第一张”。窗口大小见 [SWITCH_COOLDOWN_MS]。
+                if (now - lastSwitchTriggerAt < SWITCH_COOLDOWN_MS) return
+                lastSwitchTriggerAt = now
                 advanceImage()
                 drawFrame(force = true)
                 scheduleAutoSwitch()
@@ -641,17 +659,70 @@ class MultiPictureWallpaperService : WallpaperService() {
             if (list.isEmpty()) return
             val x = if (systemScrolls) rawX else shownX
             // 先捕获当前已解码的旧图，再推进索引
-            val oldBase = if (usingLock) lockIndex else currentIndex
-            val oldDisplayIdx = currentDisplayIndex(list.size, oldBase, x)
+            val committedBase = if (usingLock) lockIndex else currentIndex
+            val oldDisplayIdx = currentDisplayIndex(list.size, committedBase, x)
             val oldPic = pictureAt(oldDisplayIdx, list) ?: lastDrawnPic
-            // 优先采用预取阶段算好并已解码的那一张（保证“已解好的图”和“实际切换到的图”一致）
-            val nextBase = takeQueuedNext(list) ?: nextBaseIndex(list, oldBase, oldDisplayIdx)
-            if (usingLock) lockIndex = nextBase else currentIndex = nextBase
-            // 立即触发新图在独立解码线程中预解码
-            val newBase = if (usingLock) lockIndex else currentIndex
-            val newDisplayIdx = currentDisplayIndex(list.size, newBase, x)
-            pictureAt(newDisplayIdx, list)
+
+            // 上一个待提交目标是否还有效（列表没变、key 对得上、也没进失败退避）
+            val pendingValid = pendingSwitchBase in list.indices &&
+                pendingSwitchKey != null &&
+                list[pendingSwitchBase].key == pendingSwitchKey &&
+                failed[pendingSwitchKey!!] == null
+            if (!pendingValid) {
+                pendingSwitchBase = -1
+                pendingSwitchKey = null
+            }
+
+            // 前进基准：有 pending 时从 pending 继续往前数，这样连点 3 次就是“前进 3 张”，
+            // 而不是每次都从同一张重算（原来会出现连点却始终切不到新图的问题）。
+            val cursor = if (pendingValid) pendingSwitchBase else committedBase
+            val targetBase = if (pendingValid) {
+                val cursorDisplay = currentDisplayIndex(list.size, cursor, x)
+                nextBaseIndex(list, cursor, cursorDisplay)
+            } else {
+                // 优先采用预取阶段算好并已解码的那一张（保证“已解好的图”和“实际切换到的图”一致）
+                takeQueuedNext(list) ?: nextBaseIndex(list, cursor, oldDisplayIdx)
+            }
+
+            // 已解码 → 立即提交；否则只记下目标、保持当前画面并预解码，等解码完成再提交。
+            // 这是“不再黑屏、也不再退回第一张”的关键：可见索引在目标图就绪前完全不动。
+            if (cache.get(list[targetBase].key) == null) {
+                pendingSwitchBase = targetBase
+                pendingSwitchKey = list[targetBase].key
+                pictureAt(currentDisplayIndex(list.size, targetBase, x), list)
+                scheduleFrame()
+                return
+            }
+            commitSwitch(usingLock, targetBase, oldPic)
+        }
+
+        /** 提交一次切图：推进索引、开过渡并重绘。 */
+        private fun commitSwitch(usingLock: Boolean, targetBase: Int, oldPic: DecodedPicture?) {
+            if (usingLock) lockIndex = targetBase else currentIndex = targetBase
+            pendingSwitchBase = -1
+            pendingSwitchKey = null
             beginTransition(oldPic)
+        }
+
+        /**
+         * 待提交目标解码完成：真正执行这次切图。
+         *
+         * 从 `requestDecode` 的解码完成回调里调用，此时目标图已在 LruCache 中，
+         * `beginTransition` 能立刻拿到新图，过渡从第一帧就是完整的。
+         */
+        private fun resolvePendingSwitch() {
+            val key = pendingSwitchKey ?: return
+            val usingLock = isLockScreen && config.lockEnabled && lockImages.isNotEmpty()
+            val list = if (usingLock) lockImages else images
+            val base = list.indexOfFirst { it.key == key }
+            if (base < 0) {
+                pendingSwitchBase = -1
+                pendingSwitchKey = null
+                return
+            }
+            val oldPic = lastDrawnPic
+            commitSwitch(usingLock, base, oldPic)
+            drawFrame(force = true)
         }
 
         /** 取出预取的下一张；列表已变（重扫/切换图源）时丢弃。 */
@@ -1121,6 +1192,18 @@ class MultiPictureWallpaperService : WallpaperService() {
                     drawPicture(canvas, oldPic, viewport, viewport, pan)
                     drawReflection(canvas, oldPic, viewport, viewport, pan)
                 }
+                return
+            }
+            // 目标跟旧图是同一张（例如列表只有一张、或随机兜底回到同一张）：
+            // 直接结束过渡，避免“淡出又淡入同一张”的闪烁与无意义的整帧重绘。
+            // 缓存返回的是同一个 DecodedPicture 实例，因此用位图对象引用比较即可。
+            if (oldPic != null && oldPic.bitmap === newPic.bitmap) {
+                inTransition = false
+                transitionOldPic = null
+                transitionProgress = 1f
+                lastDrawnPic = newPic
+                drawPicture(canvas, newPic, viewport, viewport, pan)
+                drawReflection(canvas, newPic, viewport, viewport, pan)
                 return
             }
             lastDrawnPic = newPic
@@ -1602,9 +1685,11 @@ class MultiPictureWallpaperService : WallpaperService() {
                             lockImages.clear()
                             lockIndex = 0
                         }
-                        // 列表已换，预取队列作废
+                        // 列表已换，预取队列与待提交目标一起作废（索引已重映射，旧目标不再可信）
                         queuedNextBase = -1
                         queuedNextKey = null
+                        pendingSwitchBase = -1
+                        pendingSwitchKey = null
                         scheduleFrame()
                     }
                 }
@@ -1670,9 +1755,11 @@ class MultiPictureWallpaperService : WallpaperService() {
                             images.clear()
                             currentIndex = 0
                         }
-                        // 列表已换，预取队列作废
+                        // 列表已换，预取队列与待提交目标一起作废（索引已重映射，旧目标不再可信）
                         queuedNextBase = -1
                         queuedNextKey = null
+                        pendingSwitchBase = -1
+                        pendingSwitchKey = null
                         scheduleFrame()
                     }
                 }
@@ -1693,7 +1780,11 @@ class MultiPictureWallpaperService : WallpaperService() {
             failed.clear()
             queuedNextBase = -1
             queuedNextKey = null
-            lastDrawnPic = null
+            pendingSwitchBase = -1
+            pendingSwitchKey = null
+            // 注意：这里**不再**把 lastDrawnPic 置空。
+            // 缩放方式/视口变化后旧 Bitmap 依然可画，留着它可以让画面继续显示上一张，
+            // 等新尺寸的图解码好再替换；直接置空会让过渡帧找不到兜底图，表现为黑屏一闪。
         }
 
         private fun pictureAt(index: Int, list: List<ImageRef>): DecodedPicture? {
@@ -1744,9 +1835,16 @@ class MultiPictureWallpaperService : WallpaperService() {
                     pending.remove(ref.key)
                     if (pic != null) {
                         cache.put(ref.key, pic)
+                        // 这张正是双击/定时切图等待的目标：解码一好就提交，画面全程停在上一张
+                        if (pendingSwitchKey == ref.key) resolvePendingSwitch()
                         scheduleFrame()
                     } else {
                         failed[ref.key] = SystemClock.elapsedRealtime()
+                        // 目标图解码失败：放弃这次待提交，避免后续双击一直被它堵住
+                        if (pendingSwitchKey == ref.key) {
+                            pendingSwitchBase = -1
+                            pendingSwitchKey = null
+                        }
                         scheduleFrame()
                     }
                 }
@@ -1812,6 +1910,15 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         /** 单次轻点按下到抬起的最大时长（ms），过滤长按。 */
         const val TAP_MAX_DURATION_MS = 300L
+
+        /**
+         * 双击切图的冷却窗口（ms）：窗口内再次双击只当作无效手势，不触发切图。
+         *
+         * 目的是避免连续双击把多个解码任务串行塞进解码线程（单张大图几百毫秒），
+         * 造成“卡顿一下、画面却还停在上一张甚至退回第一张”的观感。
+         * 觉得切换太“粘”可以调小（如 350），太容易连切就调大（如 500）。
+         */
+        const val SWITCH_COOLDOWN_MS = 420L
 
         /** 双击判定：两次点击时间差下限（ms），与系统 ViewConfiguration.DOUBLE_TAP_MIN_TIME 对齐。 */
         const val DOUBLE_TAP_MIN_MS = 40L
