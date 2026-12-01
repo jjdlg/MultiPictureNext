@@ -16,6 +16,17 @@
 
 ---
 
+## 项目协作分工
+
+本项目由「产品经理 + 程序员」两位 AI 协作完成，分工如下：
+
+| 角色 | 成员 | 职责 |
+| --- | --- | --- |
+| 产品经理 | **Gemini** | 需求定义与优先级、交互与视觉方向、验收标准、发版说明 |
+| 程序员 | **DSH** | 架构设计、Kotlin / Compose / Miuix 实现、渲染与性能优化、构建与签名配置 |
+
+---
+
 ## 特性
 
 ### 图库与加载
@@ -74,7 +85,26 @@
 
 ---
 
-## 构建
+## 下载安装（普通用户）
+
+前往 **[GitHub Releases](https://github.com/jjdlg/MultiPictureNext/releases)** 下载最新版本的 `app-release.apk` 直接安装：
+
+| 项 | 值 |
+| --- | --- |
+| 最新版本 | `v0.1.0`（`versionCode 1`） |
+| 包名 | `com.multipicture.next` |
+| 安装要求 | Android 8.0 及以上（`minSdk 26`），无 CPU 架构限制 |
+| 签名 | 项目正式证书，V1 / V2 / V3 全签名，可覆盖升级 |
+
+```bash
+adb install -r app-release.apk
+```
+
+安装后打开应用授予媒体权限，选择图片文件夹，再点「应用壁纸」即可（详见下方[使用步骤](#使用步骤)）。
+
+---
+
+## 本地构建
 
 ### 1. 准备环境
 
@@ -103,16 +133,57 @@ export JAVA_HOME=/path/to/jdk-17
 
 产物：`app/build/outputs/apk/debug/app-debug.apk`
 
-发布包（需自行配置签名）：
+### 3. 构建正式包（Release）
 
 ```bash
-gradlew.bat assembleRelease --console=plain
+# Windows
+gradlew.bat clean assembleRelease --console=plain
+
+# macOS / Linux
+./gradlew clean assembleRelease --console=plain
 ```
 
-### 3. 安装与启用
+产物：`app/build/outputs/apk/release/app-release.apk`
+
+签名采用**可选启用**策略，构建脚本会自动探测：
+
+| 条件 | 行为 |
+| --- | --- |
+| 根目录存在 `keystore.properties`，且其中 `storeFile` 指向的密钥库存在、密码与别名非空 | 自动创建 `release` signingConfig，输出**已签名** APK |
+| 上述任一项缺失（典型场景：从 GitHub 克隆后直接构建） | 静默跳过签名，不报错，输出**未签名** APK；`assembleDebug` 完全不受影响 |
+
+需要本地签名时，在项目根目录新建 `keystore.properties`（已被 `.gitignore` 忽略，**切勿提交**）：
+
+```properties
+storeFile=release.jks
+storePassword=<你的密钥库口令>
+keyAlias=<你的别名>
+keyPassword=<你的密钥口令>
+```
+
+并把密钥库放到 `app/release.jks`（`storeFile` 相对 `app` 模块目录解析）。密钥库可用 `keytool` 生成：
 
 ```bash
+keytool -genkeypair -v -keystore app/release.jks -storetype PKCS12 \
+  -alias multipicture -keyalg RSA -keysize 4096 -validity 10000
+```
+
+验签：
+
+```bash
+"$ANDROID_HOME/build-tools/<版本>/apksigner" verify --print-certs \
+  app/build/outputs/apk/release/app-release.apk
+```
+
+> ⚠️ 正式密钥一旦丢失，就无法用同一 `applicationId` 发布可覆盖升级的新版本，请离线备份 `release.jks` 与口令。
+
+### 4. 安装与启用
+
+```bash
+# 调试包
 adb install -r app/build/outputs/apk/debug/app-debug.apk
+# 或正式包
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
 然后在「设置 → 壁纸 → 动态壁纸」中选择 **MultiPicture Next**，或打开应用点击概览卡片上的

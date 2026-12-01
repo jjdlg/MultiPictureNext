@@ -215,7 +215,26 @@ class MultiPictureWallpaperService : WallpaperService() {
         private var decodeViewW = 0
         private var decodeViewH = 0
         private val pending = HashSet<String>()
-        private val failed = HashSet<String>()
+
+        /**
+         * 解码失败记录：`key -> 上次失败时刻（elapsedRealtime）`。
+         *
+         * 原先是永久黑名单（HashSet），一次 OOM / 超时就把这张图永久踢掉：选中它时
+         * `pictureAt()` 永远返回 null，画面只能退回 `lastDrawnPic`（常常就是第一张图），
+         * 于是出现“卡顿一下之后就固定回退同一张图”。现在改成**退避重试**：
+         * 距上次失败超过 [DECODE_RETRY_MS] 会重新尝试解码。
+         */
+        private val failed = HashMap<String, Long>()
+
+        /** 最近随机抽中的图片 key（环形，上限 [RANDOM_HISTORY]）：避免短时间内重复抽到同一张。 */
+        private val recentRandomKeys = ArrayDeque<String>(RANDOM_HISTORY)
+
+        /**
+         * 预取队列：定时切图/双击切图前就提前算好并解码“下一张”。
+         * 20 万级图库单张大图解码可能几百毫秒，等切换那一刻才解码，观感上就是“没切 / 卡住”。
+         */
+        private var queuedNextBase = -1
+        private var queuedNextKey: String? = null
         private val cache = object : LruCache<String, DecodedPicture>(cacheBudgetBytes()) {
             override fun sizeOf(key: String, value: DecodedPicture): Int = value.byteCount
         }
@@ -233,6 +252,13 @@ class MultiPictureWallpaperService : WallpaperService() {
         private val dimPaint = Paint().apply { color = 0x33000000 }
         private val messageBgPaint = Paint()
         private val reflectPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+
+        /**
+         * 倒影层合成用的 Paint：过渡期间用它给整条镜像带乘一个 alpha，
+         * 让倒影跟主图一起淡入淡出（之前倒影只在 `t >= 1f` 时补画，导致主图已到位、
+         * 倒影却“闪一下”生硬跳出）。alpha = 255 时不传给 saveLayer，保持零额外开销。
+         */
+        private val reflectLayerPaint = Paint()
 
         /** 顶部 / 底部倒影各一份渐变遮罩缓存：DST_IN 常驻 Paint，Shader 只在几何变化时重建。 */
         private val reflectionBottomGradient = MirrorGradient()
@@ -582,6 +608,8 @@ class MultiPictureWallpaperService : WallpaperService() {
             if (interval <= 0 || !visibleNow) return
             val elapsed = SystemClock.elapsedRealtime() - lastSwitchAt
             val delay = (interval - elapsed).coerceAtLeast(0L)
+            // 提前把下一张解码好：等到点再解码会明显看到“旧图停住”
+            prefetchNext()
             mainHandler.postAtTime({
                 if (visibleNow) {
                     advanceImage()
@@ -616,38 +644,85 @@ class MultiPictureWallpaperService : WallpaperService() {
             val oldBase = if (usingLock) lockIndex else currentIndex
             val oldDisplayIdx = currentDisplayIndex(list.size, oldBase, x)
             val oldPic = pictureAt(oldDisplayIdx, list) ?: lastDrawnPic
-            if (usingLock) {
-                lockIndex = if (config.order == SortOrder.RANDOM) {
-                    // 随机模式：从整个列表真随机选取（尽量避开当前这张）
-                    if (list.size == 1) 0 else {
-                        var next: Int
-                        do {
-                            next = random.nextInt(list.size)
-                        } while (next == lockIndex && list.size > 1)
-                        next
-                    }
-                } else {
-                    (lockIndex + 1) % lockImages.size
-                }
-            } else {
-                currentIndex = if (config.order == SortOrder.RANDOM) {
-                    // 随机模式：从整个列表真随机选取（尽量避开当前这张）
-                    if (list.size == 1) 0 else {
-                        var next: Int
-                        do {
-                            next = random.nextInt(list.size)
-                        } while (next == currentIndex && list.size > 1)
-                        next
-                    }
-                } else {
-                    (currentIndex + 1) % images.size
-                }
-            }
+            // 优先采用预取阶段算好并已解码的那一张（保证“已解好的图”和“实际切换到的图”一致）
+            val nextBase = takeQueuedNext(list) ?: nextBaseIndex(list, oldBase, oldDisplayIdx)
+            if (usingLock) lockIndex = nextBase else currentIndex = nextBase
             // 立即触发新图在独立解码线程中预解码
             val newBase = if (usingLock) lockIndex else currentIndex
             val newDisplayIdx = currentDisplayIndex(list.size, newBase, x)
             pictureAt(newDisplayIdx, list)
             beginTransition(oldPic)
+        }
+
+        /** 取出预取的下一张；列表已变（重扫/切换图源）时丢弃。 */
+        private fun takeQueuedNext(list: List<ImageRef>): Int? {
+            val queued = queuedNextBase
+            val key = queuedNextKey
+            queuedNextBase = -1
+            queuedNextKey = null
+            if (queued !in list.indices || key == null) return null
+            return if (list[queued].key == key) queued else null
+        }
+
+        /**
+         * 计算下一个基准索引。
+         *
+         * - 顺序 / 时间排序：环形前进一张；
+         * - 随机：全表随机，但必须同时避开「当前基准索引」「当前屏幕上真正显示的那张」以及
+         *   最近 [RANDOM_HISTORY] 张。原实现只避开 base、且用的是 `do/while` 无界重试，
+         *   在 perScreen（基准索引 ≠ 显示索引）或小图库时容易连续抽中同一张，看起来就是“卡住不动”；
+         * - 有界重试 [MAX_RANDOM_ATTEMPTS] 次后按环形顺序兜底，**保证 size > 1 时一定换一张**。
+         */
+        private fun nextBaseIndex(list: List<ImageRef>, baseIndex: Int, displayIndex: Int): Int {
+            val n = list.size
+            if (n <= 1) return 0
+            if (config.order != SortOrder.RANDOM) return (baseIndex + 1) % n
+            val currentKey = list.getOrNull(displayIndex)?.key
+            var candidate = baseIndex
+            for (attempt in 0 until MAX_RANDOM_ATTEMPTS) {
+                candidate = random.nextInt(n)
+                val key = list[candidate].key
+                if (candidate != baseIndex && key != currentKey && key !in recentRandomKeys) {
+                    rememberRandom(key)
+                    return candidate
+                }
+            }
+            // 兜底：从当前显示位置往后找第一张不在最近历史里的
+            for (step in 1..n) {
+                val idx = (displayIndex + step) % n
+                val key = list[idx].key
+                if (idx != baseIndex && key != currentKey && key !in recentRandomKeys) {
+                    rememberRandom(key)
+                    return idx
+                }
+            }
+            rememberRandom(list[candidate].key)
+            return candidate
+        }
+
+        private fun rememberRandom(key: String) {
+            if (recentRandomKeys.size >= RANDOM_HISTORY) recentRandomKeys.removeFirst()
+            recentRandomKeys.addLast(key)
+        }
+
+        /**
+         * 提前算好并预解码“下一张”。
+         *
+         * 在每次安排定时切图之后调用：等真正切图时图已经解好，`beginTransition` 能立刻拿到
+         * 新图，不会出现“旧图停住 → 黑一下 → 才换”的观感。
+         */
+        private fun prefetchNext() {
+            val usingLock = isLockScreen && config.lockEnabled && lockImages.isNotEmpty()
+            val list = if (usingLock) lockImages else images
+            if (list.size <= 1) return
+            val base = if (usingLock) lockIndex else currentIndex
+            val x = if (systemScrolls) rawX else shownX
+            val display = currentDisplayIndex(list.size, base, x)
+            val next = nextBaseIndex(list, base, display)
+            queuedNextBase = next
+            queuedNextKey = list[next].key
+            // 按显示索引预解码（perScreen 下基准索引与显示索引不同）
+            pictureAt(currentDisplayIndex(list.size, next, x), list)
         }
 
         /**
@@ -859,11 +934,15 @@ class MultiPictureWallpaperService : WallpaperService() {
                 // 不可见的屏（交叉淡入的远端、缩放归零等）直接跳过，省一次绘制
                 if (!prepareScreenEffect(transition, i - pos, 0f, vw, vh)) continue
                 val idx = ((baseIndex + i) % n + n) % n
-                val pic = pictureAt(idx, list) ?: continue
+                val decoded = pictureAt(idx, list)
                 if (i == current) {
+                    // 当前这一屏的新图还没解码好时沿用上一帧，避免滑动途中整屏闪黑
+                    val pic = decoded ?: lastDrawnPic ?: continue
                     lastDrawnPic = pic
+                    drawScreenPage(canvas, pic)
+                } else if (decoded != null) {
+                    drawScreenPage(canvas, decoded)
                 }
-                drawScreenPage(canvas, pic)
             }
             // 预取相邻页，避免真正滑过去时才开始解码
             for (i in (first - 1)..(last + 1)) {
@@ -1027,12 +1106,15 @@ class MultiPictureWallpaperService : WallpaperService() {
          */
         private fun drawTransitionFrame(canvas: Canvas, x: Float, list: List<ImageRef>, index: Int) {
             val idx = index.coerceIn(0, list.lastIndex)
-            val ref = list.getOrNull(idx)
-            val oldPic = transitionOldPic
+            // 旧图：过渡开始时抓到的强引用；万一没有（例如刚好清过缓存），退回上一帧画过的图，
+            // 保证任何情况下都有东西可画，不会出现“整屏黑掉等解码”。
+            val oldPic = transitionOldPic ?: lastDrawnPic
             val newPic = pictureAt(idx, list)
             val pan = if (config.followScroll) x else 0.5f
-            // 新图仍在解码中：先保持旧图显示并延迟过渡起点，解码完成后再平滑过渡
-            if (newPic == null && ref != null && ref.key !in failed) {
+            // 新图还没解码出来（正在解码 / 解码失败退避中）：保持旧图并推迟过渡起点。
+            // 以前这里还额外要求「不在失败名单里」，导致解码失败时旧图淡出后什么都不画，
+            // 画面直接黑掉 —— 这正是“卡顿后黑屏”的直接来源，现在一律兜底。
+            if (newPic == null) {
                 transitionStart = SystemClock.uptimeMillis()
                 transitionProgress = 0f
                 if (oldPic != null) {
@@ -1041,27 +1123,24 @@ class MultiPictureWallpaperService : WallpaperService() {
                 }
                 return
             }
-            if (newPic != null) {
-                lastDrawnPic = newPic
-            }
+            lastDrawnPic = newPic
             val p = transitionProgress  // 0..1，三次缓出
             val t = p * p * (3f - 2f * p)   // smoothstep
 
             when (resolvedTransitionMode) {
                 TransitionMode.FADE -> {
-                    // 旧图淡出，新图淡入
+                    // 旧图淡出，新图淡入；倒影跟随各自的透明度一起淡，避免“主图到位后倒影才跳出”
                     if (oldPic != null) {
                         bitmapPaintAlpha.alpha = ((1f - t) * 255f).toInt().coerceIn(0, 255)
                         drawPictureWithPaint(canvas, oldPic, viewport, viewport, pan, bitmapPaintAlpha)
+                        drawReflection(canvas, oldPic, viewport, viewport, pan, 1f - t)
                     }
-                    if (newPic != null) {
-                        bitmapPaintAlpha.alpha = (t * 255f).toInt().coerceIn(0, 255)
-                        drawPictureWithPaint(canvas, newPic, viewport, viewport, pan, bitmapPaintAlpha)
-                        if (t >= 1f) drawReflection(canvas, newPic, viewport, viewport, pan)
-                    }
+                    bitmapPaintAlpha.alpha = (t * 255f).toInt().coerceIn(0, 255)
+                    drawPictureWithPaint(canvas, newPic, viewport, viewport, pan, bitmapPaintAlpha)
+                    drawReflection(canvas, newPic, viewport, viewport, pan, t)
                 }
                 TransitionMode.SLIDE -> {
-                    // 旧图向左滑出，新图从右滑入
+                    // 旧图向左滑出，新图从右滑入（倒影与各自的主图同位移，一起滑）
                     val vw = viewport.width()
                     val oldOffset = -t * vw
                     val newOffset = (1f - t) * vw
@@ -1070,16 +1149,16 @@ class MultiPictureWallpaperService : WallpaperService() {
                         clipRect.set(viewport)
                         canvas.save(); canvas.clipRect(viewport)
                         drawPicture(canvas, oldPic, pageRect, clipRect, pan)
+                        drawReflection(canvas, oldPic, pageRect, clipRect, pan)
                         canvas.restore()
                     }
-                    if (newPic != null) {
-                        pageRect.set(viewport); pageRect.offset(newOffset, 0f)
-                        clipRect.set(viewport)
-                        canvas.save(); canvas.clipRect(viewport)
-                        drawPicture(canvas, newPic, pageRect, clipRect, pan)
-                        canvas.restore()
-                        if (t >= 1f) drawReflection(canvas, newPic, viewport, viewport, pan)
-                    }
+                    // 新图非空（上面的兜底已保证），倒影与主图同位移一起滑出/滑入
+                    pageRect.set(viewport); pageRect.offset(newOffset, 0f)
+                    clipRect.set(viewport)
+                    canvas.save(); canvas.clipRect(viewport)
+                    drawPicture(canvas, newPic, pageRect, clipRect, pan)
+                    drawReflection(canvas, newPic, pageRect, clipRect, pan)
+                    canvas.restore()
                 }
                 TransitionMode.ZOOM -> {
                     // 旧图缩小淡出（scale 1→0.85），新图放大淡入（scale 1.15→1）
@@ -1089,17 +1168,16 @@ class MultiPictureWallpaperService : WallpaperService() {
                         canvas.save()
                         canvas.scale(scale, scale, viewport.centerX(), viewport.centerY())
                         drawPictureWithPaint(canvas, oldPic, viewport, viewport, pan, bitmapPaintAlpha)
+                        drawReflection(canvas, oldPic, viewport, viewport, pan, 1f - t)
                         canvas.restore()
                     }
-                    if (newPic != null) {
-                        val scale = 1.15f - t * 0.15f
-                        bitmapPaintAlpha.alpha = (t * 255f).toInt().coerceIn(0, 255)
-                        canvas.save()
-                        canvas.scale(scale, scale, viewport.centerX(), viewport.centerY())
-                        drawPictureWithPaint(canvas, newPic, viewport, viewport, pan, bitmapPaintAlpha)
-                        canvas.restore()
-                        if (t >= 1f) drawReflection(canvas, newPic, viewport, viewport, pan)
-                    }
+                    val scale = 1.15f - t * 0.15f
+                    bitmapPaintAlpha.alpha = (t * 255f).toInt().coerceIn(0, 255)
+                    canvas.save()
+                    canvas.scale(scale, scale, viewport.centerX(), viewport.centerY())
+                    drawPictureWithPaint(canvas, newPic, viewport, viewport, pan, bitmapPaintAlpha)
+                    drawReflection(canvas, newPic, viewport, viewport, pan, t)
+                    canvas.restore()
                 }
                 TransitionMode.FLIP -> {
                     // 简化翻转：前半段旧图缩窄（scaleX 1→0），后半段新图展开（scaleX 0→1）
@@ -1109,25 +1187,22 @@ class MultiPictureWallpaperService : WallpaperService() {
                             canvas.save()
                             canvas.scale(scaleX, 1f, viewport.centerX(), viewport.centerY())
                             drawPicture(canvas, oldPic, viewport, viewport, pan)
+                            drawReflection(canvas, oldPic, viewport, viewport, pan, 1f - t * 2f)
                             canvas.restore()
                         }
                     } else {
                         val scaleX = (t - 0.5f) * 2f
-                        if (newPic != null) {
-                            canvas.save()
-                            canvas.scale(scaleX, 1f, viewport.centerX(), viewport.centerY())
-                            drawPicture(canvas, newPic, viewport, viewport, pan)
-                            canvas.restore()
-                            if (t >= 1f) drawReflection(canvas, newPic, viewport, viewport, pan)
-                        }
+                        canvas.save()
+                        canvas.scale(scaleX, 1f, viewport.centerX(), viewport.centerY())
+                        drawPicture(canvas, newPic, viewport, viewport, pan)
+                        drawReflection(canvas, newPic, viewport, viewport, pan, (t - 0.5f) * 2f)
+                        canvas.restore()
                     }
                 }
                 else -> {
                     // NONE / fallback：直接绘制新图
-                    if (newPic != null) {
-                        drawPicture(canvas, newPic, viewport, viewport, pan)
-                        drawReflection(canvas, newPic, viewport, viewport, pan)
-                    }
+                    drawPicture(canvas, newPic, viewport, viewport, pan)
+                    drawReflection(canvas, newPic, viewport, viewport, pan)
                 }
             }
         }
@@ -1154,8 +1229,10 @@ class MultiPictureWallpaperService : WallpaperService() {
             page: RectF,
             clip: RectF = page,
             pan: Float = 0.5f,
+            alpha: Float = 1f,
         ) {
             if (!config.showReflection) return
+            if (alpha <= 0.004f) return
             val ratio = config.reflectionHeightRatio
             if (ratio <= 0f) return
             val pw = page.width()
@@ -1196,6 +1273,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                 clipBottom = clipBottom,
                 gradient = reflectionBottomGradient,
                 downwards = true,
+                alpha = alpha,
             )
             // 顶部倒影：镜面向上，与底部完全对称
             drawMirrorBand(
@@ -1212,6 +1290,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                 clipBottom = clipBottom,
                 gradient = reflectionTopGradient,
                 downwards = false,
+                alpha = alpha,
             )
         }
 
@@ -1235,6 +1314,7 @@ class MultiPictureWallpaperService : WallpaperService() {
             clipBottom: Float,
             gradient: MirrorGradient,
             downwards: Boolean,
+            alpha: Float = 1f,
         ) {
             val bandTop = if (downwards) axisY else axisY - refH
             val bandBottom = if (downwards) axisY + refH else axisY
@@ -1260,9 +1340,17 @@ class MultiPictureWallpaperService : WallpaperService() {
             val layerBottom = if (downwards) bottom + MIRROR_EDGE_PAD else bottom
             if (iLeft >= iRight || layerTop >= layerBottom) return
 
-            // 独立 layer：DST_IN 只作用在 layer 内的倒影像素上，不影响 layer 之外的画面
+            // 独立 layer：DST_IN 只作用在 layer 内的倒影像素上，不影响 layer 之外的画面。
+            // 过渡期间用 reflectLayerPaint 给整条带乘 alpha（跟随主图一起淡入淡出）；
+            // alpha = 1 时传 null，保持与之前完全一致的零额外开销路径。
+            val layerPaint = if (alpha >= 0.999f) {
+                null
+            } else {
+                reflectLayerPaint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
+                reflectLayerPaint
+            }
             canvas.saveLayer(
-                iLeft.toFloat(), layerTop.toFloat(), iRight.toFloat(), layerBottom.toFloat(), null,
+                iLeft.toFloat(), layerTop.toFloat(), iRight.toFloat(), layerBottom.toFloat(), layerPaint,
             )
 
             matrix2.reset()
@@ -1498,15 +1586,25 @@ class MultiPictureWallpaperService : WallpaperService() {
                         val sorted = (result as? ScanResult.Success)?.images
                         if (sorted != null) {
                             val currentKey = lockImages.getOrNull(lockIndex)?.key
+                            val previous = lockIndex
                             lockImages.clear()
                             lockImages.addAll(sorted)
-                            lockIndex = if (currentKey != null) {
-                                sorted.indexOfFirst { it.key == currentKey }.takeIf { it >= 0 } ?: 0
-                            } else 0
+                            lockIndex = if (sorted.isEmpty()) {
+                                0
+                            } else if (currentKey != null) {
+                                val found = sorted.indexOfFirst { it.key == currentKey }
+                                // 找不到（图片被删/改名）时保持原序号并夹紧，绝不跳回第 0 张
+                                if (found >= 0) found else previous.coerceIn(0, sorted.lastIndex)
+                            } else {
+                                previous.coerceIn(0, sorted.lastIndex)
+                            }
                         } else {
                             lockImages.clear()
                             lockIndex = 0
                         }
+                        // 列表已换，预取队列作废
+                        queuedNextBase = -1
+                        queuedNextKey = null
                         scheduleFrame()
                     }
                 }
@@ -1556,15 +1654,25 @@ class MultiPictureWallpaperService : WallpaperService() {
                         val sorted = (result as? ScanResult.Success)?.images
                         if (sorted != null) {
                             val currentKey = images.getOrNull(currentIndex)?.key
+                            val previous = currentIndex
                             images.clear()
                             images.addAll(sorted)
-                            currentIndex = if (currentKey != null) {
-                                sorted.indexOfFirst { it.key == currentKey }.takeIf { it >= 0 } ?: 0
-                            } else 0
+                            currentIndex = if (sorted.isEmpty()) {
+                                0
+                            } else if (currentKey != null) {
+                                val found = sorted.indexOfFirst { it.key == currentKey }
+                                // 找不到（图片被删/改名）时保持原序号并夹紧，绝不跳回第 0 张
+                                if (found >= 0) found else previous.coerceIn(0, sorted.lastIndex)
+                            } else {
+                                previous.coerceIn(0, sorted.lastIndex)
+                            }
                         } else {
                             images.clear()
                             currentIndex = 0
                         }
+                        // 列表已换，预取队列作废
+                        queuedNextBase = -1
+                        queuedNextKey = null
                         scheduleFrame()
                     }
                 }
@@ -1583,6 +1691,8 @@ class MultiPictureWallpaperService : WallpaperService() {
             cache.evictAll()
             pending.clear()
             failed.clear()
+            queuedNextBase = -1
+            queuedNextKey = null
             lastDrawnPic = null
         }
 
@@ -1595,7 +1705,13 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         private fun requestDecode(ref: ImageRef) {
             if (decodeViewW <= 0 || decodeViewH <= 0) return
-            if (ref.key in failed || !pending.add(ref.key)) return
+            val failedAt = failed[ref.key]
+            if (failedAt != null) {
+                // 退避窗口内不再重试；窗口结束后移除记录重新尝试（不再永久拉黑）
+                if (SystemClock.elapsedRealtime() - failedAt < DECODE_RETRY_MS) return
+                failed.remove(ref.key)
+            }
+            if (!pending.add(ref.key)) return
             val gen = decodeGen
             val vw = decodeViewW
             val vh = decodeViewH
@@ -1607,8 +1723,21 @@ class MultiPictureWallpaperService : WallpaperService() {
                 val pic = try {
                     BitmapLoader.decode(service, ref, vw, vh, mode, exif, blur)
                 } catch (t: Throwable) {
-                    Log.w(TAG, "decode failed: ${ref.name}", t)
-                    null
+                    if (t is OutOfMemoryError) {
+                        // 20 万级图库下 OOM 是“卡顿一下然后画面不动”的常见诱因：
+                        // 立刻腾空缓存（LruCache 内部已同步）再重试一次，仍失败则走退避重试。
+                        Log.w(TAG, "decode OOM, evicting cache and retrying: ${ref.name}", t)
+                        cache.evictAll()
+                        try {
+                            BitmapLoader.decode(service, ref, vw, vh, mode, exif, blur)
+                        } catch (t2: Throwable) {
+                            Log.w(TAG, "decode retry after OOM failed: ${ref.name}", t2)
+                            null
+                        }
+                    } else {
+                        Log.w(TAG, "decode failed: ${ref.name}", t)
+                        null
+                    }
                 }
                 mainHandler.post {
                     if (gen != decodeGen) return@post
@@ -1617,7 +1746,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                         cache.put(ref.key, pic)
                         scheduleFrame()
                     } else {
-                        failed.add(ref.key)
+                        failed[ref.key] = SystemClock.elapsedRealtime()
                         scheduleFrame()
                     }
                 }
@@ -1671,6 +1800,15 @@ class MultiPictureWallpaperService : WallpaperService() {
         const val JUMP_ANIM_MS = 320f
         /** 20 万级图库周期静默刷新间隔（10 分钟）。 */
         const val RESCAN_INTERVAL_MS = 10 * 60_000L
+
+        /** 解码失败后的退避重试窗口（ms）：窗口内不重试，窗口外重新尝试，避免永久黑名单。 */
+        const val DECODE_RETRY_MS = 4_000L
+
+        /** 随机选图的最大重试次数；超过后按环形顺序兜底，保证 size > 1 时一定会换图。 */
+        const val MAX_RANDOM_ATTEMPTS = 12
+
+        /** 随机选图的“最近历史”容量：最近这么多张不会被重复抽中。 */
+        const val RANDOM_HISTORY = 8
 
         /** 单次轻点按下到抬起的最大时长（ms），过滤长按。 */
         const val TAP_MAX_DURATION_MS = 300L
