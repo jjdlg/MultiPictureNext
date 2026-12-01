@@ -151,6 +151,18 @@ object WallpaperPrefs {
     /** 分区索引的分区时长下标；0 = 关闭分区索引。 */
     const val KEY_SHARD_PERIOD = "shard_period"
 
+    // ---- 分区索引运行态（仅供设置页展示，服务写入） ----
+    /** 当前分区号（0 起）。 */
+    const val KEY_SHARD_INDEX = "shard_index_current"
+    /** 当前分区里的图片张数。 */
+    const val KEY_SHARD_SIZE = "shard_size"
+    /** 本分区已播放到的位置（0 起，0 表示还没切过）。 */
+    const val KEY_SHARD_POS = "shard_position"
+    /** 有图的分区总数（用于「分区 7/24」里的分母）。 */
+    const val KEY_SHARD_COUNT = "shard_count"
+    /** 下次轮换的墙上时间（System.currentTimeMillis），0 表示分区模式未启用。 */
+    const val KEY_SHARD_NEXT_AT = "shard_next_at"
+
     const val KEY_TRANSITION_DURATION = "transition_duration"
     const val KEY_SCREEN_TRANSITION = "screen_transition"
     const val KEY_REFLECTION = "show_reflection"

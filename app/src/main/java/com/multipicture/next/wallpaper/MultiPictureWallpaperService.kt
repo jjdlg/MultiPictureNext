@@ -845,6 +845,8 @@ class MultiPictureWallpaperService : WallpaperService() {
             pendingSwitchBase = -1
             pendingSwitchKey = null
             rememberPosition(usingLock, targetBase)
+            // 分区模式下同步刷新「本区进度」，设置页状态卡据此显示 321/17,482
+            if (shardMode && !usingLock) publishShardStats(position = targetBase)
             beginTransition(oldPic)
         }
 
@@ -2146,6 +2148,13 @@ class MultiPictureWallpaperService : WallpaperService() {
             shardOrderPos = 0
             shardBag = null
             shardBagPos = 0
+            prefs.edit()
+                .remove(WallpaperPrefs.KEY_SHARD_INDEX)
+                .remove(WallpaperPrefs.KEY_SHARD_SIZE)
+                .remove(WallpaperPrefs.KEY_SHARD_POS)
+                .remove(WallpaperPrefs.KEY_SHARD_COUNT)
+                .putLong(WallpaperPrefs.KEY_SHARD_NEXT_AT, 0L)
+                .apply()
             if (clearIndex) ShardIndex.clear(service)
         }
 
@@ -2208,6 +2217,21 @@ class MultiPictureWallpaperService : WallpaperService() {
             }
         }
 
+        /** 把分区运行态写进偏好，供设置页状态卡展示（分区号 / 本区张数 / 下次轮换时间）。 */
+        private fun publishShardStats(position: Int = -1) {
+            val period = config.shardPeriodMs
+            val editor = prefs.edit()
+                .putInt(WallpaperPrefs.KEY_SHARD_INDEX, currentShard)
+                .putInt(WallpaperPrefs.KEY_SHARD_SIZE, images.size)
+                .putInt(WallpaperPrefs.KEY_SHARD_COUNT, shardOrder.size.coerceAtLeast(1))
+                .putLong(
+                    WallpaperPrefs.KEY_SHARD_NEXT_AT,
+                    if (period > 0L) System.currentTimeMillis() + period else 0L,
+                )
+            if (position >= 0) editor.putInt(WallpaperPrefs.KEY_SHARD_POS, position)
+            editor.apply()
+        }
+
         /** 把某个分区的列表换成当前图源，并按 key 续上上次显示的位置。 */
         private fun applyShardList(shard: Int, list: ArrayList<ImageRef>) {
             val previousKey = images.getOrNull(currentIndex)?.key ?: restoreKey
@@ -2234,6 +2258,7 @@ class MultiPictureWallpaperService : WallpaperService() {
             pendingSwitchKey = null
             pageOverrides.clear()
             clearPendingPage()
+            publishShardStats(position = currentIndex)
             scheduleFrame()
         }
 

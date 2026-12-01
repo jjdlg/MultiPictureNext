@@ -63,6 +63,7 @@ import com.multipicture.next.data.WallpaperPrefs
 import com.multipicture.next.util.StorageAccess
 import com.multipicture.next.util.WallpaperLauncher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -276,6 +277,23 @@ private fun OverviewTab(
     val lockIndependent = remember(resumeTick) {
         prefs.getBoolean(WallpaperPrefs.KEY_LOCK_ENABLED, WallpaperPrefs.DEFAULT_LOCK_ENABLED)
     }
+    // 分区索引运行态：服务把它们写进偏好，这里每秒读一次，展示「分区 7/24 · 本区 321/17,482 · 58 分后轮换」
+    val shardStatus by rememberShardStatus(resumeTick)
+    val shardLine = shardStatus?.let { st ->
+        if (st.nextAtMs <= 0L || st.size <= 0) {
+            null
+        } else {
+            val remaining = formatShardRemaining(st.nextAtMs - System.currentTimeMillis())
+            stringResource(
+                R.string.card_shard_line,
+                st.index + 1,
+                st.count,
+                NumberFormat.getIntegerInstance().format(st.position.toLong()),
+                NumberFormat.getIntegerInstance().format(st.size.toLong()),
+                remaining,
+            )
+        }
+    }
     val indexedText = when {
         indexedCount < 0 -> stringResource(R.string.card_stat_indexed_scanning)
         indexedCount == 0 -> stringResource(R.string.card_stat_indexed_empty)
@@ -294,6 +312,7 @@ private fun OverviewTab(
                 lockText = stringResource(
                     if (lockIndependent) R.string.card_stat_lock_on else R.string.card_stat_lock_off,
                 ),
+                shardLine = shardLine,
                 onApply = {
                     if (!WallpaperLauncher.open(context)) {
                         context.toast(R.string.toast_wallpaper_picker_unavailable)
@@ -347,6 +366,7 @@ private fun StatusBanner(
     indexedText: String,
     intervalText: String,
     lockText: String,
+    shardLine: String?,
     onApply: () -> Unit,
 ) {
     val scheme = MiuixTheme.colorScheme
@@ -413,6 +433,17 @@ private fun StatusBanner(
             StatChip(text = indexedText, background = chipBg, color = chipText, modifier = Modifier.weight(1.3f))
             StatChip(text = intervalText, background = chipBg, color = chipText, modifier = Modifier.weight(1f))
             StatChip(text = lockText, background = chipBg, color = chipText, modifier = Modifier.weight(1f))
+        }
+
+        if (shardLine != null) {
+            Text(
+                text = shardLine,
+                modifier = Modifier.padding(top = 9.dp),
+                style = MiuixTheme.textStyles.footnote1,
+                color = bodyColor.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
 
         TextButton(
@@ -872,6 +903,49 @@ private fun PrefSwitch(
         title = stringResource(title),
         summary = stringResource(summary(checked)),
     )
+}
+
+/** 分区索引运行态快照（服务写入 SharedPreferences，这里只读）。 */
+private data class ShardStatus(
+    val index: Int,
+    val count: Int,
+    val size: Int,
+    val position: Int,
+    val nextAtMs: Long,
+)
+
+/** 每秒读一次分区运行态：分区切换、进度推进、轮换倒计时都能实时反映。 */
+@Composable
+private fun rememberShardStatus(refreshKey: Int): State<ShardStatus?> {
+    val context = LocalContext.current
+    return produceState<ShardStatus?>(initialValue = null, refreshKey) {
+        val prefs = WallpaperPrefs.prefs(context)
+        while (true) {
+            val nextAt = prefs.getLong(WallpaperPrefs.KEY_SHARD_NEXT_AT, 0L)
+            value = if (nextAt <= 0L) {
+                null
+            } else {
+                ShardStatus(
+                    index = prefs.getInt(WallpaperPrefs.KEY_SHARD_INDEX, 0),
+                    count = prefs.getInt(WallpaperPrefs.KEY_SHARD_COUNT, 1).coerceAtLeast(1),
+                    size = prefs.getInt(WallpaperPrefs.KEY_SHARD_SIZE, 0),
+                    position = prefs.getInt(WallpaperPrefs.KEY_SHARD_POS, 0),
+                    nextAtMs = nextAt,
+                )
+            }
+            delay(1000L)
+        }
+    }
+}
+
+/** 把「还有多久轮换」格式化成人话。 */
+private fun formatShardRemaining(ms: Long): String {
+    val totalSeconds = (ms.coerceAtLeast(0L)) / 1000L
+    return when {
+        totalSeconds >= 3600L -> "${totalSeconds / 3600L} 小时 ${(totalSeconds % 3600L) / 60L} 分"
+        totalSeconds >= 60L -> "${totalSeconds / 60L} 分"
+        else -> "${totalSeconds} 秒"
+    }
 }
 
 /**
