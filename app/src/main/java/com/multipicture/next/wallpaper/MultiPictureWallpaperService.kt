@@ -485,6 +485,7 @@ class MultiPictureWallpaperService : WallpaperService() {
             // Surface 重建（如 setFixedSize）后若仍可见，重新恢复自动切图调度
             if (visibleNow) {
                 scheduleAutoSwitch()
+                onBecameVisible()
             }
         }
 
@@ -507,8 +508,9 @@ class MultiPictureWallpaperService : WallpaperService() {
                 shownX = rawX
                 refreshDisplaySize()
                 if (scan != null) scheduleIdleRescan()
-                // 重新可见时若已到点，节拍里会立刻补切；这里只补一帧
+                // 先画一帧保证回来立刻有画面，再按策略决定是否补切
                 drawFrame(force = true)
+                onBecameVisible()
                 scheduleAutoSwitch()
             } else {
                 stopFrames()
@@ -770,9 +772,30 @@ class MultiPictureWallpaperService : WallpaperService() {
         private fun tickAutoSwitch() {
             if (config.intervalMs <= 0L) return   // 「仅手动」
             if (!surfaceReady) return             // 屏幕熄灭 / 表面销毁：等下一拍
+            // 不可见时不换图：离屏期间只让时间走，避免把切换"浪费"在用户看不到的时候
+            if (!visibleNow) return
             val now = System.currentTimeMillis()
             val base = if (lastSwitchWall > 0L) lastSwitchWall else now
             if (now - base < config.intervalMs) return
+            fireAutoSwitch()
+        }
+
+        /**
+         * 回到桌面时的补切：
+         * - 开关关闭（默认）：离屏期间不换图，回来时若已过一整个间隔就立刻补切一次；
+         * - 开关打开：只要上次切换距今超过 [RETURN_MIN_INTERVAL_MS] 就换一张，
+         *   制造「每次回桌面都有新图」的体感。
+         * 两种情况都受 [RETURN_MIN_INTERVAL_MS] 节流，避免频繁切 App 造成密集换图。
+         */
+        private fun onBecameVisible() {
+            if (config.intervalMs <= 0L) return
+            if (!surfaceReady) return
+            val now = System.currentTimeMillis()
+            val base = if (lastSwitchWall > 0L) lastSwitchWall else now
+            val elapsed = now - base
+            val gate = if (config.returnSwitch) RETURN_MIN_INTERVAL_MS else config.intervalMs
+            if (elapsed < gate) return
+            if (elapsed < RETURN_MIN_INTERVAL_MS) return
             fireAutoSwitch()
         }
 
@@ -2574,6 +2597,8 @@ class MultiPictureWallpaperService : WallpaperService() {
          * 觉得切换太“粘”可以调小（如 350），太容易连切就调大（如 500）。
          */
         const val SWITCH_COOLDOWN_MS = 1_200L
+        /** 回到桌面补切的最短间隔：低于这个值时，切出去看一眼再回来不会换图。 */
+        const val RETURN_MIN_INTERVAL_MS = 60_000L
 
         /** 预取队列长度：始终把后面这几张提前解码好，切图时直接落图。 */
         const val PREFETCH_AHEAD = 3

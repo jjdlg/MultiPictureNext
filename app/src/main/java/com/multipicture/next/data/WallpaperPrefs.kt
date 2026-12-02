@@ -81,6 +81,8 @@ data class WallpaperConfig(
     val lockFolderPath: String?,
     /** 锁屏专用缩放方式；null 表示“跟随桌面”。 */
     val lockScreenScaleMode: ScaleMode?,
+    /** 回到桌面就换一张（关闭时只在到点后补切一次）。 */
+    val returnSwitch: Boolean,
     /** 分区索引的分区时长下标（对应 R.array.shard_period_entries）。 */
     val shardPeriodIndex: Int,
     /** 切图过渡效果模式。 */
@@ -143,6 +145,7 @@ object WallpaperPrefs {
     const val KEY_LOCK_FOLDER_URI = "lock_folder_tree_uri"
     const val KEY_LOCK_FOLDER_PATH = "lock_folder_path"
     const val KEY_LOCK_SCALE_MODE = "lock_scale_mode"
+    const val KEY_RETURN_SWITCH = "return_switch"
 
     /** 上次真正显示出来的图片（key / index）：进程被系统回收后据此续上，避免回到第一张。 */
     const val KEY_LAST_SHOWN_KEY = "last_shown_key"
@@ -199,6 +202,7 @@ object WallpaperPrefs {
     const val DEFAULT_LOCK_ENABLED = false
     /** 锁屏缩放方式下标；0 = 跟随桌面，1..3 = ScaleMode.entries 顺序。 */
     const val DEFAULT_LOCK_SCALE_MODE = 0
+    const val DEFAULT_RETURN_SWITCH = false
     /** 默认 1 小时轮换分区（用户 42 万张场景的推荐值）。 */
     const val DEFAULT_SHARD_PERIOD = 2
 
@@ -269,6 +273,7 @@ object WallpaperPrefs {
         lockFolderPath = prefs.getString(KEY_LOCK_FOLDER_PATH, null),
         shardPeriodIndex = prefs.getInt(KEY_SHARD_PERIOD, DEFAULT_SHARD_PERIOD)
             .coerceIn(0, SHARD_PERIOD_MS.lastIndex),
+        returnSwitch = prefs.getBoolean(KEY_RETURN_SWITCH, DEFAULT_RETURN_SWITCH),
         lockScreenScaleMode = lockScaleModeOf(
             prefs.getInt(KEY_LOCK_SCALE_MODE, DEFAULT_LOCK_SCALE_MODE),
         ),

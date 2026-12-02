@@ -759,6 +759,17 @@ private fun SwitchTab(
                 ) { checked ->
                     if (checked) R.string.pref_double_tap_summary_on else R.string.pref_double_tap_summary_off
                 }
+                PrefSwitch(
+                    title = R.string.pref_return_switch,
+                    key = WallpaperPrefs.KEY_RETURN_SWITCH,
+                    default = WallpaperPrefs.DEFAULT_RETURN_SWITCH,
+                ) { checked ->
+                    if (checked) {
+                        R.string.pref_return_switch_summary_on
+                    } else {
+                        R.string.pref_return_switch_summary_off
+                    }
+                }
             }
         }
 

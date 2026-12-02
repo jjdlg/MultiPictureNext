@@ -33,6 +33,9 @@
     <string name="pref_interval">切换间隔</string>
     <string name="pref_order">播放顺序</string>
     <string name="pref_double_tap">双击切换下一张</string>
+    <string name="pref_return_switch">回到桌面就换一张</string>
+    <string name="pref_return_switch_summary_on">每次回桌面都换（最少间隔 1 分钟）</string>
+    <string name="pref_return_switch_summary_off">离屏不换图，回桌面时到点才补切</string>
     <string name="pref_double_tap_summary_on">在桌面空白处双击立即切换</string>
     <string name="pref_double_tap_summary_off">已关闭</string>
 
