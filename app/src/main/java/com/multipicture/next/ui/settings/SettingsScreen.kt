@@ -41,13 +41,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.PathBuilder
-import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -68,12 +65,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.Home
+import top.yukonga.miuix.kmp.icon.extended.Image
+import top.yukonga.miuix.kmp.icon.extended.Ok
+import top.yukonga.miuix.kmp.icon.extended.Replace
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.FloatingNavigationBar
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -164,19 +167,22 @@ fun SettingsScreen(resumeTick: Int) {
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    val scheme = MiuixTheme.colorScheme
+    Box(modifier = Modifier.fillMaxSize().background(scheme.surface)) {
         Scaffold(
+            containerColor = Color.Transparent,
             topBar = {
                 val tab = SettingsTab.entries[tabIndex]
                 TopAppBar(
                     title = stringResource(tab.label),
                     largeTitle = stringResource(tab.largeTitle),
+                    color = scheme.surface,
                     scrollBehavior = scrollBehavior,
                 )
             },
             bottomBar = {
                 FloatingNavigationBar(
-                    color = MiuixTheme.colorScheme.surfaceContainer,
+                    color = scheme.surfaceContainer.copy(alpha = 0.92f),
                     cornerRadius = 26.dp,
                     horizontalOutSidePadding = 44.dp,
                     shadowElevation = 2.dp,
@@ -197,6 +203,20 @@ fun SettingsScreen(resumeTick: Int) {
                 bottom = innerPadding.calculateBottomPadding(),
             )
             val scrollConnection = scrollBehavior.nestedScrollConnection
+            Box(modifier = Modifier.fillMaxSize()) {
+                // 顶部柔光：从顶栏下沿开始、两端透明，给卡片一层很淡的主题色底
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color.Transparent,
+                                0.35f to scheme.primary.copy(alpha = 0.13f),
+                                1f to Color.Transparent,
+                            ),
+                        ),
+                )
             when (SettingsTab.entries[tabIndex]) {
                 SettingsTab.OVERVIEW -> OverviewTab(
                     contentPadding = contentPadding,
@@ -234,6 +254,7 @@ fun SettingsScreen(resumeTick: Int) {
                     lockFolderRefresh = lockFolderRefresh + resumeTick * 1000,
                     onPickLockFolder = { showFolderPicker = true },
                 )
+            }
             }
         }
 
@@ -483,7 +504,7 @@ private fun StatusBanner(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = CheckMarkIcon,
+                    imageVector = MiuixIcons.Ok,
                     contentDescription = null,
                     modifier = Modifier.size(22.dp),
                     tint = accent,
@@ -1123,85 +1144,7 @@ private fun NavigationItem(
 }
 
 private fun tabIcon(tab: SettingsTab): ImageVector = when (tab) {
-    SettingsTab.OVERVIEW -> HomeTabIcon
-    SettingsTab.DISPLAY -> DisplayTabIcon
-    SettingsTab.SWITCH -> SwitchTabIcon
-}
-
-// ============================ 自建图标（不引入 miuix-icons 依赖） ============================
-
-/**
- * 统一用描边（stroke）构建图标：线宽 1.6～1.8、圆头圆角，避免实心块面的生硬直角。
- * 颜色由 `Icon(tint = …)` 通过 ColorFilter 覆盖，这里只需给一个占位色。
- */
-private fun strokeIcon(name: String, strokeWidth: Float = 1.7f, block: PathBuilder.() -> Unit): ImageVector =
-    ImageVector.Builder(
-        name = name,
-        defaultWidth = 24.dp,
-        defaultHeight = 24.dp,
-        viewportWidth = 24f,
-        viewportHeight = 24f,
-    ).apply {
-        path(
-            stroke = SolidColor(Color.Black),
-            strokeLineWidth = strokeWidth,
-            strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round,
-        ) { block() }
-    }.build()
-
-/** 概览：圆角房形轮廓（屋顶 + 圆角墙体）。 */
-private val HomeTabIcon: ImageVector = strokeIcon("MpHome") {
-    // 屋顶
-    moveTo(3.9f, 10.9f)
-    lineTo(12f, 4.2f)
-    lineTo(20.1f, 10.9f)
-    // 墙体：下方两角用二次贝塞尔收圆
-    moveTo(6.1f, 9.7f)
-    lineTo(6.1f, 17.3f)
-    quadTo(6.1f, 19.9f, 8.7f, 19.9f)
-    lineTo(15.3f, 19.9f)
-    quadTo(17.9f, 19.9f, 17.9f, 17.3f)
-    lineTo(17.9f, 9.7f)
-}
-
-/** 显示：圆角屏幕 + 细支架。 */
-private val DisplayTabIcon: ImageVector = strokeIcon("MpDisplay") {
-    moveTo(4.5f, 7.1f)
-    quadTo(4.5f, 4.8f, 6.8f, 4.8f)
-    lineTo(17.2f, 4.8f)
-    quadTo(19.5f, 4.8f, 19.5f, 7.1f)
-    lineTo(19.5f, 12.5f)
-    quadTo(19.5f, 14.8f, 17.2f, 14.8f)
-    lineTo(6.8f, 14.8f)
-    quadTo(4.5f, 14.8f, 4.5f, 12.5f)
-    close()
-    // 支架
-    moveTo(12f, 14.8f)
-    lineTo(12f, 18.4f)
-    moveTo(9.1f, 19.3f)
-    lineTo(14.9f, 19.3f)
-}
-
-/** 切换：上下两支相对的箭头。 */
-private val SwitchTabIcon: ImageVector = strokeIcon("MpSwitch") {
-    // 上行箭头（向右）
-    moveTo(4.9f, 9.1f)
-    lineTo(18.3f, 9.1f)
-    moveTo(15.6f, 6.4f)
-    lineTo(18.4f, 9.1f)
-    lineTo(15.6f, 11.8f)
-    // 下行箭头（向左）
-    moveTo(19.1f, 14.9f)
-    lineTo(5.7f, 14.9f)
-    moveTo(8.4f, 12.2f)
-    lineTo(5.6f, 14.9f)
-    lineTo(8.4f, 17.6f)
-}
-
-/** 状态卡片的对勾：加粗圆头，视觉更轻盈。 */
-private val CheckMarkIcon: ImageVector = strokeIcon("MpCheck", strokeWidth = 2.1f) {
-    moveTo(5.6f, 12.7f)
-    lineTo(9.9f, 16.9f)
-    lineTo(18.4f, 7.4f)
+    SettingsTab.OVERVIEW -> MiuixIcons.Home
+    SettingsTab.DISPLAY -> MiuixIcons.Image
+    SettingsTab.SWITCH -> MiuixIcons.Replace
 }
