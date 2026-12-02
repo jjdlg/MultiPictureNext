@@ -177,6 +177,9 @@ object WallpaperPrefs {
      */
     const val KEY_LAST_SWITCH_WALL = "last_switch_wall"
 
+    /** 本次运行周期内自动切图的次数（状态卡展示，用于判断定时器有没有跑）。 */
+    const val KEY_AUTO_FIRES = "auto_fires"
+
     const val KEY_TRANSITION_DURATION = "transition_duration"
     const val KEY_SCREEN_TRANSITION = "screen_transition"
     const val KEY_REFLECTION = "show_reflection"

@@ -135,6 +135,6 @@
     <string name="pref_shard_period_summary_360">每 6 小时换一个分区，单区停留最久</string>
 
     <string name="card_shard_line">分区 %1$d/%2$d · 本区 %3$s/%4$s · %5$s后轮换</string>
-    <string name="card_switch_line">上次切图 %1$s前</string>
+    <string name="card_switch_line">上次切图 %1$s前 · 自动切 %2$d 次</string>
     <string name="card_shard_line_idle">整库模式（未启用分区索引）</string>
 </resources>

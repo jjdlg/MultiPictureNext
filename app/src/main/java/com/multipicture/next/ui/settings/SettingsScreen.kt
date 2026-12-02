@@ -323,11 +323,12 @@ private fun OverviewTab(
     val shardStatus by rememberShardStatus(resumeTick)
     // 运行态诊断：上次切图距今多久。定时器若被系统冻住，这个数字会一直涨，便于判断「到底有没有在切」
     val lastSwitchWall by rememberLastSwitchWall(resumeTick)
+    val autoFires by rememberAutoFires(resumeTick)
     val switchLine = if (lastSwitchWall <= 0L) {
         null
     } else {
         val ago = (System.currentTimeMillis() - lastSwitchWall).coerceAtLeast(0L)
-        stringResource(R.string.card_switch_line, formatElapsed(ago))
+        stringResource(R.string.card_switch_line, formatElapsed(ago), autoFires)
     }
     val shardLine = shardStatus?.let { st ->
         if (st.nextAtMs <= 0L || st.size <= 0) {
@@ -1017,6 +1018,22 @@ private fun rememberLastSwitchWall(refreshKey: Int): State<Long> {
     return produceState(initialValue = prefs.getLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, 0L), refreshKey) {
         while (true) {
             value = prefs.getLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, 0L)
+            delay(1000L)
+        }
+    }
+}
+
+/**
+ * 自动切图次数：服务端每自动切一次就 +1。这个数字不涨，说明节拍器没跑；
+ * 它在涨但画面没变，说明切到了同一张（预取/索引的问题）。
+ */
+@Composable
+private fun rememberAutoFires(refreshKey: Int): State<Int> {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    return produceState(initialValue = prefs.getInt(WallpaperPrefs.KEY_AUTO_FIRES, 0), refreshKey) {
+        while (true) {
+            value = prefs.getInt(WallpaperPrefs.KEY_AUTO_FIRES, 0)
             delay(1000L)
         }
     }

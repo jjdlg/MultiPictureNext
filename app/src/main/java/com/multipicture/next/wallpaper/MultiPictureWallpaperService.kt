@@ -188,6 +188,12 @@ class MultiPictureWallpaperService : WallpaperService() {
         // 初始化为当前时间，防止 elapsed=now-0 导致首次 scheduleAutoSwitch delay=0 无限循环
         private var lastSwitchAt = SystemClock.elapsedRealtime()
 
+        /** 上次自动切图的墙上时间：唯一的计时基准，进程重建后也有效。 */
+        private var lastSwitchWall = 0L
+
+        /** 本次引擎生命周期内自动切图的次数（写进偏好，状态卡展示，用于定位「到底有没有跑」）。 */
+        private var autoSwitchFires = 0
+
         // ---- 双击检测（触摸通道与 onCommand 通道独立状态，避免坐标空间/双派发互相覆盖） ----
         private val touchTap = TapState()
         private val commandTap = TapState()
@@ -447,15 +453,17 @@ class MultiPictureWallpaperService : WallpaperService() {
             registerPowerSaveReceiver()
             refreshDisplaySize()
             applySquareSurfaceFix()
-            restoreLastSwitchClock()
+            lastSwitchWall = prefs.getLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, 0L)
+                .takeIf { it > 0L } ?: System.currentTimeMillis()
+            autoSwitchFires = prefs.getInt(WallpaperPrefs.KEY_AUTO_FIRES, 0)
             rescan(lock = false, resetList = true)
             rescan(lock = true, resetList = true)
-            armHeartbeat()
+            armAutoTick()
         }
 
         override fun onDestroy() {
             engineAlive = false
-            mainHandler.removeCallbacksAndMessages(HEARTBEAT_TOKEN)
+            mainHandler.removeCallbacksAndMessages(AUTO_TICK_TOKEN)
             mainHandler.removeCallbacksAndMessages(IDLE_RESCAN_TOKEN)
             service.unregisterComponentCallbacks(memoryCallback)
             prefs.unregisterOnSharedPreferenceChangeListener(this)
@@ -493,18 +501,13 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         override fun onVisibilityChanged(visible: Boolean) {
             visibleNow = visible
-            armHeartbeat()
+            armAutoTick()
             if (visible) {
                 animating = false
                 shownX = rawX
                 refreshDisplaySize()
-                val now = SystemClock.elapsedRealtime()
                 if (scan != null) scheduleIdleRescan()
-                // 重新可见时若定时已超时，立即切图
-                val interval = config.intervalMs
-                if (interval > 0 && lastSwitchAt > 0 && now - lastSwitchAt >= interval) {
-                    advanceImage()
-                }
+                // 重新可见时若已到点，节拍里会立刻补切；这里只补一帧
                 drawFrame(force = true)
                 scheduleAutoSwitch()
             } else {
@@ -743,66 +746,54 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         // ================= 自动切换 =================
 
-        private fun scheduleAutoSwitch() {
-            mainHandler.removeCallbacksAndMessages(AUTO_SWITCH_TOKEN)
-            val interval = config.intervalMs
-            if (interval <= 0 || !visibleNow) return
-            val elapsed = SystemClock.elapsedRealtime() - lastSwitchAt
-            val delay = (interval - elapsed).coerceAtLeast(0L)
-            // 提前把下一张解码好：等到点再解码会明显看到“旧图停住”
-            prefetchNext()
-            mainHandler.postAtTime({
-                if (visibleNow) {
-                    advanceImage()
-                    drawFrame(force = true)
-                    scheduleAutoSwitch()
-                }
-            }, AUTO_SWITCH_TOKEN, SystemClock.uptimeMillis() + delay)
-            armHeartbeat()
-        }
-
         /**
-         * 定时切图心跳。
+         * 自动切换：只保留**一个**定时源。
          *
-         * `postAtTime` 用的是 uptimeMillis：息屏 Doze、MIUI/HyperOS 的进程冻结或省电策略
-         * 都可能把整个 Handler 挂住，醒来后就不再切图（「超过设定时间还没切换」）。
-         * 这里每 15 秒回一次头，用 elapsedRealtime 判断是否已超时，超时立刻补切一张。
+         * 旧实现是「postAtTime 一次性定时器 + 15 秒心跳」两套东西，而且都要求 `visibleNow == true`。
+         * HyperOS 上 `onVisibilityChanged(true)` 并不可靠——双击走的是触摸 / `onCommand` 通道，
+         * 完全不看这个标志，于是就会出现「双击能切、定时永远不切」。
+         * 现在改成 5 秒一拍的节拍器，用**墙上时间**判断是否到点，只要求 surface 可用。
          */
-        private fun armHeartbeat() {
-            mainHandler.removeCallbacksAndMessages(HEARTBEAT_TOKEN)
+        private fun armAutoTick() {
+            mainHandler.removeCallbacksAndMessages(AUTO_TICK_TOKEN)
             if (!engineAlive) return
             mainHandler.postAtTime({
                 if (!engineAlive) return@postAtTime
-                if (visibleNow) {
-                    val interval = config.intervalMs
-                    if (interval > 0L && SystemClock.elapsedRealtime() - lastSwitchAt >= interval) {
-                        advanceImage()
-                        drawFrame(force = true)
-                        scheduleAutoSwitch()
-                    }
-                }
-                // 心跳永不自己停：引擎活着就一直续，避免某次「不可见」把它掐死后彻底失效
-                armHeartbeat()
-            }, HEARTBEAT_TOKEN, SystemClock.uptimeMillis() + HEARTBEAT_MS)
+                tickAutoSwitch()
+                armAutoTick()
+            }, AUTO_TICK_TOKEN, SystemClock.uptimeMillis() + AUTO_TICK_MS)
         }
 
-        /**
-         * 用上次切图的墙上时间恢复计时起点。
-         *
-         * 进程被 LMK 回收、壁纸重新绑定时 elapsedRealtime 会重置成“刚刚”，
-         * 于是每重建一次就重新等一个间隔——大图库频繁重建时就会表现为“永远不切”。
-         */
-        private fun restoreLastSwitchClock() {
-            val wall = prefs.getLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, 0L)
-            if (wall <= 0L) return
-            val ago = (System.currentTimeMillis() - wall).coerceAtLeast(0L)
-            lastSwitchAt = SystemClock.elapsedRealtime() - ago
+        /** 兼容旧调用点：排定时器 = 挂上节拍。 */
+        private fun scheduleAutoSwitch() = armAutoTick()
+
+        private fun tickAutoSwitch() {
+            if (config.intervalMs <= 0L) return   // 「仅手动」
+            if (!surfaceReady) return             // 屏幕熄灭 / 表面销毁：等下一拍
+            val now = System.currentTimeMillis()
+            val base = if (lastSwitchWall > 0L) lastSwitchWall else now
+            if (now - base < config.intervalMs) return
+            fireAutoSwitch()
         }
 
-        /** 记录本次切图的墙上时间，供进程重建后续上计时。 */
-        private fun rememberSwitchClock() {
+        /** 到点切图：先落盘计时起点，再推进索引并强制画一帧。 */
+        private fun fireAutoSwitch() {
+            lastSwitchWall = System.currentTimeMillis()
+            autoSwitchFires++
             prefs.edit()
-                .putLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, System.currentTimeMillis())
+                .putLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, lastSwitchWall)
+                .putInt(WallpaperPrefs.KEY_AUTO_FIRES, autoSwitchFires)
+                .apply()
+            prefetchNext()
+            advanceImage()
+            drawFrame(force = true)
+        }
+
+        /** 记录一次切图时间：既作为自动切换的计时起点，也用于进程重建后恢复。 */
+        private fun rememberSwitchClock() {
+            lastSwitchWall = System.currentTimeMillis()
+            prefs.edit()
+                .putLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, lastSwitchWall)
                 .apply()
         }
 
@@ -1126,7 +1117,7 @@ class MultiPictureWallpaperService : WallpaperService() {
         // ================= 帧调度 =================
 
         private fun scheduleFrame() {
-            if (frameScheduled || !visibleNow || !surfaceReady) return
+            if (frameScheduled || !surfaceReady) return
             frameScheduled = true
             choreographer.postFrameCallback(frameCallback)
         }
@@ -2556,7 +2547,10 @@ class MultiPictureWallpaperService : WallpaperService() {
         const val RESCAN_IDLE_RETRY_MS = 30_000L
 
         /** 定时切图心跳间隔：防止 uptime 被系统冻结后定时器彻底失效。 */
-        const val HEARTBEAT_MS = 15_000L
+        /** 自动切换节拍：每 5 秒检查一次是否到点。 */
+        const val AUTO_TICK_MS = 5_000L
+
+        val AUTO_TICK_TOKEN = Any()
 
         /** 解码失败后的退避重试窗口（ms）：窗口内不重试，窗口外重新尝试，避免永久黑名单。 */
         const val DECODE_RETRY_MS = 4_000L
@@ -2594,11 +2588,8 @@ class MultiPictureWallpaperService : WallpaperService() {
         /** 双击触发后的去重冷却窗口（ms），避免 onTouchEvent 与 onCommand 重复触发。 */
         const val DOUBLE_TAP_COOLDOWN_MS = 250L
 
-        /** mainHandler.postAtTime token，用于取消自动切换任务。 */
+        /** mainHandler.postAtTime token，用于取消自动切换任务（旧实现保留，节拍器用 AUTO_TICK_TOKEN）。 */
         val AUTO_SWITCH_TOKEN = Any()
-
-        /** 心跳任务的 token（与自动切换分开，避免互相取消）。 */
-        private val HEARTBEAT_TOKEN = Any()
 
         /** 空闲重扫任务的 token。 */
         private val IDLE_RESCAN_TOKEN = Any()
