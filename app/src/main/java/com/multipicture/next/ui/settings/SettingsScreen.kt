@@ -500,26 +500,41 @@ private fun StatusBanner(
             StatChip(text = lockText, background = chipBg, color = chipText, modifier = Modifier.weight(1f))
         }
 
-        if (shardLine != null) {
-            Text(
-                text = shardLine,
-                modifier = Modifier.padding(top = 9.dp),
-                style = MiuixTheme.textStyles.footnote1,
-                color = bodyColor.copy(alpha = 0.85f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        if (switchLine != null) {
-            Text(
-                text = switchLine,
-                modifier = Modifier.padding(top = if (shardLine != null) 2.dp else 9.dp),
-                style = MiuixTheme.textStyles.footnote1,
-                color = bodyColor.copy(alpha = 0.7f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        // 运行态诊断（分区进度 / 上次切图）：收进一块浅色内嵌面板，和上面的统计胶囊区分层级
+        if (shardLine != null || switchLine != null) {
+            val panelBg = if (active) {
+                scheme.primary.copy(alpha = 0.06f)
+            } else {
+                scheme.onSurface.copy(alpha = 0.04f)
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(panelBg)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (shardLine != null) {
+                    Text(
+                        text = shardLine,
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = bodyColor.copy(alpha = 0.9f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (switchLine != null) {
+                    Text(
+                        text = switchLine,
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = bodyColor.copy(alpha = 0.75f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
 
         TextButton(
@@ -1078,23 +1093,31 @@ private fun NavigationItem(
     val scheme = MiuixTheme.colorScheme
     val tint = if (selected) scheme.primary else scheme.onSurfaceContainer.copy(alpha = 0.45f)
     val pill = if (selected) scheme.primary.copy(alpha = 0.12f) else Color.Transparent
-    Box(
+    Column(
         modifier = Modifier
-            .size(width = 56.dp, height = 38.dp)
-            .clip(RoundedCornerShape(19.dp))
+            .size(width = 66.dp, height = 48.dp)
+            .clip(RoundedCornerShape(24.dp))
             .background(pill)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick,
             ),
-        contentAlignment = Alignment.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
-            modifier = Modifier.size(23.dp),
+            modifier = Modifier.size(20.dp),
             tint = tint,
+        )
+        Text(
+            text = label,
+            modifier = Modifier.padding(top = 3.dp),
+            style = MiuixTheme.textStyles.footnote2,
+            color = tint,
+            maxLines = 1,
         )
     }
 }
