@@ -1,0 +1,80 @@
+# 新会话交接（Handoff）
+
+> 给接手的 AI / 新会话用：这里只写「不看代码就会踩坑」的东西，产品说明见 README。
+
+## 0. 一句话现状
+
+`MultiPicture Next` v0.1.18（`versionCode 19`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
+Kotlin 2.4.20 + Compose + Miuix 0.9.4（`miuix-ui` / `miuix-preference` / `miuix-icons` / `miuix-blur`），
+AGP 9.5.3，R8 开启（`isMinifyEnabled` / `isShrinkResources` = true，APK ≈ 2.3 MB）。
+
+## 1. 构建 / 安装 / 发版
+
+```bat
+set JAVA_HOME=C:\\Users\\86131\\.jdks\\jbr-17.0.14
+gradlew.bat assembleRelease --console=plain
+:: 产物 app\build\outputs\apk\release\app-release.apk
+```
+
+- 签名：`keystore.properties` + `app/release.jks`（均在 `.gitignore` 里，**不要提交**）；缺失时静默产出未签名包。
+- 模拟器（AVD `Pixel_3a_API_35_extension_level_13_x86_64`，1080×2220，无头）：
+  ```bat
+  emulator -avd Pixel_3a_API_35_extension_level_13_x86_64 -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -port 5554
+  adb install -r app\build\outputs\apk\release\app-release.apk
+  adb shell appops set com.multipicture.next MANAGE_EXTERNAL_STORAGE allow
+  ```
+- 设壁纸：`am start -a android.service.wallpaper.CHANGE_LIVE_WALLPAPER --ecn android.service.wallpaper.extra.LIVE_WALLPAPER_COMPONENT com.multipicture.next/com.multipicture.next.wallpaper.MultiPictureWallpaperService`
+  → 点 `Set wallpaper`(540,2060) → 弹窗选第二项(540,1241) → `dumpsys wallpaper | grep mWallpaperComponent` 应含本应用。
+- 发版：`git push` 后用 `git credential fill` 取 token → `POST /releases`（tag `vX.Y.Z`）→ `POST /releases/{id}/assets?name=app-release.apk` 上传。
+  Windows 上别用 `/tmp` 存临时文件（不存在）。
+
+## 2. 代码地图（`app/src/main/java/com/multipicture/next/`）
+
+| 文件 | 职责 / 关键点 |
+| --- | --- |
+| `wallpaper/MultiPictureWallpaperService.kt`（约 2700 行） | 壁纸 Service + `PictureEngine`：扫描、分区、索引推进、绘制（全景/每屏/过渡）、倒影、模糊、触摸与双击、自动切换节拍器 |
+| `wallpaper/BitmapLoader.kt` | 解码 + `ImageBlur`（下采样 320px → `RenderEffect` 硬件模糊，API 33+ 恒可用） |
+| `wallpaper/WallpaperGeometry.kt` | `scaleFor` 三种缩放、`visibleViewport`、`pageCount`、`setOrientation` |
+| `data/FolderScanner.kt` | 流式扫描（`sink` 回调模式给分区索引用）、`ImageRef`（只存路径字符串，不存 `File`） |
+| `data/ShardIndex.kt` | 24 分区索引落盘（`files/shard_index/sN.idx` + `meta.txt`） |
+| `data/WallpaperPrefs.kt` | 所有开关的 key / 默认值 / `WallpaperConfig`（唯一构造点是 `load()`） |
+| `ui/settings/SettingsScreen.kt`（约 1000 行） | 三 Tab（概览/显示/切换）、玻璃顶栏、状态大卡、各类 preference |
+| `util/WallpaperLauncher.kt` | 四级降级链打开系统壁纸选择器 |
+
+## 3. 不能破坏的不变量
+
+1. **索引推进只走两条路**：`advanceImage(onlyCurrentPage=)`（含每屏模式分支）与 `commitSwitch`。
+   `perScreen` 下 `pageOverrides` 的优先级高于 `(base + page) % n`，只改 `currentIndex` 不会让画面变——v0.1.14 的 bug。
+2. **定时器只有一个**：`armAutoTick()` 的 5 秒节拍器 + 墙上时间 `lastSwitchWall`；不要重新引入 `postAtTime` 一次性定时器或心跳，
+   `visibleNow` 判断只在 `tickAutoSwitch()` 里（离屏不换图），不要把它加回整条链路。
+3. **`scheduleFrame()` 不能依赖 `visibleNow`**：双击走的是触摸/`onCommand` 通道，加了可见性门槛就会出现「双击能切、定时不切」。
+4. **倒影**：`drawMirrorBand` 的边界必须按像素取整（镜面端向外、羽化端向内）再外扩 `MIRROR_EDGE_PAD`，
+   否则 `saveLayer` 取整 + 非抗锯齿遮罩会在羽化端留一条横线（v0.1.x 反复踩过）。
+5. **`failed` 不是永久黑名单**：失败只记时间戳，`DECODE_RETRY_MS` 后重试；`lastDrawnPic` 不要置空（黑屏来源）。
+6. **顶栏**：`TopAppBar` 必须不透明或叠 90% surface 兜底；半透明遮罩会让大标题区的卡片文字透出来。
+7. **`WallpaperConfig` 只有 `load()` 一处构造**——加字段要同步改 `load()`。
+8. 服务里没有 ktx 的 `edit { }` 扩展，写偏好用 `prefs.edit().putX(...).apply()`。
+
+## 4. 已验证的语义（别再"修"回去）
+
+- **自动切换**：离屏只累计时间不换图；回桌面时 `onBecameVisible()` 判断
+  `elapsed >= interval`（开关「回到桌面就换一张」时为 `>= 60s`）就补切一次；两个分支都受 60 秒节流。
+- **双击**：以 `ACTION_DOWN` 判定（HyperOS 桌面不一定派发 `ACTION_UP`），冷却 `SWITCH_COOLDOWN_MS = 1200ms`。
+- **分区索引**：24 区按位置哈希，按时间（30 分钟 / 1 小时 / 3 小时 / 6 小时）轮换，区内洗牌袋不重样；索引损坏自动回退整库模式。
+- **重启续位**：`last_shown_key` / `last_shown_index` 落盘，进程被回收后按 key 找回当前图。
+
+## 5. 验证套路
+
+| 要验什么 | 怎么验 |
+| --- | --- |
+| 自动切图 | `adb shell input keyevent HOME` 后每 30s `screencap`，`md5sum` 应不同 |
+| 离屏不换 | 打开系统设置停 75s，回桌面后看概览卡「自动切 N 次」只 +1 |
+| 双击 | `adb shell input tap x y` 两次（间隔 <300ms），比对截图 md5 |
+| 分区 | `adb root` 后 `ls /data/data/com.multipicture.next/files/shard_index` |
+| 内存/颜色 | 截图后按像素比对（裁掉状态栏与 dock 再算平均差），避免误判 |
+
+## 6. 还可以做
+
+- 3D 屏间过渡（cube / bookshelf 等，参考旧项目 GL 实现，Canvas 下需要 Matrix3D 近似）。
+- 玻璃底栏（`LiquidGlassNavigationBar` 那套），目前只做了顶栏。
+- 英文文案 / 多语言；`CONTRIBUTING` 与 issue 模板。
