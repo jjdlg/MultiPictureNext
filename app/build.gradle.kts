@@ -41,10 +41,10 @@ android {
 
     defaultConfig {
         applicationId = "com.multipicture.next"
-        minSdk = 26
+        minSdk = 33
         targetSdk = 35
-        versionCode = 17
-        versionName = "0.1.16"
+        versionCode = 18
+        versionName = "0.1.17"
     }
 
     androidResources {
@@ -77,8 +77,8 @@ android {
             // 发布包先关闭 R8：Compose / Miuix / WallpaperService 都依赖运行时与清单反射实例化，
             // 未经真机验证就开启混淆风险高。需要更小体积时把下面两个开关改为 true，
             // 并在 proguard-rules.pro 中补齐 keep 规则。
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -102,5 +102,6 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.miuix.ui)
     implementation(libs.miuix.preference)
+    implementation(libs.miuix.blur)
     implementation(libs.miuix.icons)
 }

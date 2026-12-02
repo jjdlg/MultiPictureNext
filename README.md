@@ -66,6 +66,7 @@
 
 - **HyperOS 风格三段式**：`Scaffold` + 可折叠大标题 + 底部悬浮胶囊导航（概览 / 显示 / 切换），Edge-to-Edge 沉浸，页面内容按分组拆成三张短列表，单页不再无限下拉。
 - **官方图标 + 主题色柔光**：导航与状态卡使用 Miuix 官方 `miuix-icons` 线性图标；内容顶部叠一层很淡的主题色竖向柔光（两端透明，无硬边），卡片与分组标题浮在上面更有层次。
+- **玻璃顶栏**：顶栏走 `miuix-blur` 的 `layerBackdrop` + `progressiveTextureBlur`（半径 15、曲线 10、surface 混合 30%），折叠时呈磨砂玻璃质感；底层另铺 90% 的 surface 兜底，任何设备上都不会透出内容影响可读性。
 - **状态大卡**：壁纸启用后整卡切成主题色浅底（`primary` 10%），右侧大号 ✓，下方三枚胶囊显示张数 / 间隔 / 锁屏模式，再用一块内嵌面板实时显示「分区 18/23 · 本区 0/6 · 59 分后轮换」与「上次切图 19 秒前 · 自动切 89 次」。
 
 ### 图库与加载
@@ -97,7 +98,7 @@
 | 壁纸窗口修正 | 修正部分 HyperOS / MIUI 机型把竖图横向拉宽的 Surface 尺寸问题 |
 
 **真高斯模糊**（不是把缩略图放大）：先下采样到长边 320px，Android 12+ 走
-`RenderEffect.createBlurEffect` + `HardwareRenderer` 的硬件模糊，Android 8 至 11 回退到自研的三次迭代盒式模糊；
+`RenderEffect.createBlurEffect` + `HardwareRenderer` 的硬件模糊（`minSdk 33` 起系统始终可用），结果随解码缓存复用；
 结果随解码结果缓存复用，`onDraw` 阶段零额外计算。
 
 **倒影**：以图片真实底边 / 顶边为镜面轴做 `postScale(1f, -1f, 0f, axisY)` 镜像，再用 `PorterDuff.Mode.DST_IN`
@@ -129,7 +130,7 @@
 | 语言 | Kotlin 2.4.20 |
 | UI | Jetpack Compose + Miuix 0.9.4（`top.yukonga.miuix.kmp`，HyperOS 风格 Compose 组件库） |
 | 构建 | AGP 9.5.3 / Gradle Wrapper |
-| 编译目标 | `compileSdk 37.2`、`targetSdk 35`、`minSdk 26`（Android 8.0+） |
+| 编译目标 | `compileSdk 37.2`、`targetSdk 35`、`minSdk 33`（Android 13+） |
 | JDK | **17** |
 
 > `compileSdk` 需要 37.2 是因为 Miuix 0.9.4 的 AAR 元数据要求 `minCompileSdk=37`；
@@ -143,9 +144,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 最新版本 | `v0.1.16`（`versionCode 17`，约 7.8 MB） |
+| 最新版本 | `v0.1.17`（`versionCode 18`，约 2.3 MB） |
 | 包名 | `com.multipicture.next` |
-| 安装要求 | Android 8.0 及以上（`minSdk 26`），无 CPU 架构限制 |
+| 安装要求 | Android 13 及以上（`minSdk 33`），无 CPU 架构限制 |
 | 签名 | 项目正式证书，V1 / V2 / V3 全签名，可覆盖升级 |
 
 ```bash
@@ -202,8 +203,7 @@ adb install -r app-release.apk
 | 权限 | 用途 |
 | --- | --- |
 | `READ_MEDIA_IMAGES` | Android 13+ 读取图片媒体 |
-| `READ_EXTERNAL_STORAGE`（API 32 及以下） | Android 8 至 12 读取图片 |
-| `MANAGE_EXTERNAL_STORAGE` | Android 11+ 可选，按原路径读取用户指定文件夹 |
+| `MANAGE_EXTERNAL_STORAGE` | 可选，按原路径读取用户指定文件夹（不授予时退回 SAF） |
 
 应用不会上传、复制或收集任何图片。
 

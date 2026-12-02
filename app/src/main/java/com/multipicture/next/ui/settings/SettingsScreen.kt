@@ -65,6 +65,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.blur.BlendColorEntry
+import top.yukonga.miuix.kmp.blur.BlurDefaults
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.ProgressiveBlur
+import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.progressiveTextureBlur
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import androidx.compose.ui.graphics.RectangleShape
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Home
 import top.yukonga.miuix.kmp.icon.extended.Image
@@ -92,6 +101,67 @@ import top.yukonga.miuix.kmp.utils.overScrollVertical
 import java.io.File
 import java.text.NumberFormat
 
+/** 顶栏玻璃参数（对齐 HyperOS 4 的渐进模糊观感）。 */
+private const val GLASS_ENABLED = true
+private const val TOP_BAR_BLUR_RADIUS = 15f
+private const val TOP_BAR_BLUR_CURVE = 10f
+private const val TOP_BAR_SURFACE_ALPHA = 0.30f
+
+/**
+ * 内容层采样器：内容容器挂 [layerBackdrop]，顶栏用 [progressiveTextureBlur] 取它的模糊结果。
+ * 运行时不支持 RuntimeShader 时返回 null，顶栏退化为不透明 surface。
+ */
+@Composable
+private fun rememberGlassBackdrop(): LayerBackdrop? {
+    if (!GLASS_ENABLED || !isRuntimeShaderSupported()) return null
+    val surface = MiuixTheme.colorScheme.surface
+    return rememberLayerBackdrop {
+        drawRect(surface)
+        drawContent()
+    }
+}
+
+/**
+ * 玻璃顶栏：底层是内容层的**渐进模糊**（上强下弱），上层是透明背景的 TopAppBar。
+ * 折叠进度越高模糊层越实，未滚动时几乎全透明，让顶部柔光直接透出来。
+ */
+@Composable
+private fun GlassTopBar(
+    backdrop: LayerBackdrop?,
+    scrollBehavior: ScrollBehavior,
+    content: @Composable () -> Unit,
+) {
+    Box {
+        // 底色：高不透明度 surface，保证在任何设备上都不会透出下方内容
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(MiuixTheme.colorScheme.surface.copy(alpha = if (backdrop != null) 0.90f else 1f)),
+        )
+        // 纹理：支持 RuntimeShader 时叠一层渐进模糊，让折叠后的顶栏有玻璃质感
+        if (backdrop != null) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .progressiveTextureBlur(
+                        backdrop = backdrop,
+                        shape = RectangleShape,
+                        gradient = ProgressiveBlur.Top.copy(curve = TOP_BAR_BLUR_CURVE),
+                        blurRadius = TOP_BAR_BLUR_RADIUS,
+                        colors = BlurDefaults.blurColors(
+                            blendColors = listOf(
+                                BlendColorEntry(
+                                    color = MiuixTheme.colorScheme.surface.copy(alpha = TOP_BAR_SURFACE_ALPHA),
+                                ),
+                            ),
+                        ),
+                    ),
+            )
+        }
+        content()
+    }
+}
+
 /** 底部导航的三个页面：概览 / 显示 / 切换。 */
 private enum class SettingsTab(@StringRes val label: Int, @StringRes val largeTitle: Int) {
     OVERVIEW(R.string.tab_overview, R.string.page_overview_title),
@@ -113,6 +183,7 @@ private enum class SettingsTab(@StringRes val label: Int, @StringRes val largeTi
 fun SettingsScreen(resumeTick: Int) {
     val context = LocalContext.current
     val scrollBehavior = MiuixScrollBehavior()
+    val backdrop = rememberGlassBackdrop()
     val prefs = remember { WallpaperPrefs.prefs(context) }
 
     var permissionRefresh by remember { mutableIntStateOf(0) }
@@ -173,12 +244,14 @@ fun SettingsScreen(resumeTick: Int) {
             containerColor = Color.Transparent,
             topBar = {
                 val tab = SettingsTab.entries[tabIndex]
-                TopAppBar(
-                    title = stringResource(tab.label),
-                    largeTitle = stringResource(tab.largeTitle),
-                    color = scheme.surface,
-                    scrollBehavior = scrollBehavior,
-                )
+                GlassTopBar(backdrop, scrollBehavior) {
+                    TopAppBar(
+                        title = stringResource(tab.label),
+                        largeTitle = stringResource(tab.largeTitle),
+                        color = if (backdrop != null) Color.Transparent else scheme.surface,
+                        scrollBehavior = scrollBehavior,
+                    )
+                }
             },
             bottomBar = {
                 FloatingNavigationBar(
@@ -203,7 +276,11 @@ fun SettingsScreen(resumeTick: Int) {
                 bottom = innerPadding.calculateBottomPadding(),
             )
             val scrollConnection = scrollBehavior.nestedScrollConnection
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier),
+            ) {
                 // 顶部柔光：从顶栏下沿开始、两端透明，给卡片一层很淡的主题色底
                 Box(
                     modifier = Modifier
