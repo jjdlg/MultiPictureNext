@@ -785,7 +785,9 @@ class MultiPictureWallpaperService : WallpaperService() {
                 .putInt(WallpaperPrefs.KEY_AUTO_FIRES, autoSwitchFires)
                 .apply()
             prefetchNext()
-            advanceImage()
+            // 每屏一图模式必须走「只换当前这一屏」的路径：pageOverrides 的优先级高于基准索引，
+            // 只推进 currentIndex 的话，被 override 覆盖过的那一屏永远不会变（画面不动但计数在涨）。
+            advanceImage(onlyCurrentPage = config.perScreen)
             drawFrame(force = true)
         }
 
