@@ -450,6 +450,7 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         override fun onDestroy() {
             mainHandler.removeCallbacksAndMessages(HEARTBEAT_TOKEN)
+            mainHandler.removeCallbacksAndMessages(IDLE_RESCAN_TOKEN)
             service.unregisterComponentCallbacks(memoryCallback)
             prefs.unregisterOnSharedPreferenceChangeListener(this)
             unregisterPowerSaveReceiver()
@@ -491,13 +492,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                 shownX = rawX
                 refreshDisplaySize()
                 val now = SystemClock.elapsedRealtime()
-                if (scan != null && !isScanningMain && now - lastScanAt > rescanIntervalMs()) {
-                    // 后台静默刷新，不清空当前列表、不重置当前索引
-                    rescan(lock = false, resetList = false)
-                    if (config.lockEnabled && !isScanningLock) {
-                        rescan(lock = true, resetList = false)
-                    }
-                }
+                if (scan != null) scheduleIdleRescan()
                 // 重新可见时若定时已超时，立即切图
                 val interval = config.intervalMs
                 if (interval > 0 && lastSwitchAt > 0 && now - lastSwitchAt >= interval) {
@@ -911,15 +906,47 @@ class MultiPictureWallpaperService : WallpaperService() {
         }
 
         /**
-         * 重扫间隔随图库规模放大。
+         * 定时重扫间隔：固定 24 小时。
          *
-         * 42 万张全量重扫要遍历 42 万个目录项并做一次全量排序，每 10 分钟来一次会让解码线程
-         * 长时间抢不到 CPU（观感就是「卡死」），因此按规模放宽到 30 / 60 分钟。
+         * 不按图库张数调档——张数本身要靠扫描才知道，拿某一刻的数字当标准只会自我循环；
+         * 真正要保证的是「别在切图/过渡的当口扫」，见 [canRescanIdle]。
          */
-        private fun rescanIntervalMs(): Long = when {
-            images.size > 200_000 -> 60 * 60_000L
-            images.size > 50_000 -> 30 * 60_000L
-            else -> RESCAN_INTERVAL_MS
+        private fun rescanIntervalMs(): Long = RESCAN_INTERVAL_MS
+
+        /**
+         * 现在是否适合重扫（只在空闲时做）。
+         *
+         * - 不能正在过渡、桌面滑动动画、或等待解码提交；
+         * - 距上次切图至少 [RESCAN_IDLE_GRACE_MS]，避免刚换完图立刻抢 IO；
+         * - 不能在扫描中，且壁纸必须可见（息屏时扫没有意义，还会拖慢唤醒）。
+         */
+        private fun canRescanIdle(): Boolean =
+            visibleNow && !isScanningMain && !inTransition && !animating &&
+                pendingSwitchKey == null &&
+                (lastSwitchAt == 0L ||
+                    SystemClock.elapsedRealtime() - lastSwitchAt >= RESCAN_IDLE_GRACE_MS)
+
+        /**
+         * 到期就挑一个空闲时机再扫，而不是一到点就抢线程。
+         *
+         * 到期但当前正忙（过渡中 / 刚切完图）时，[RESCAN_IDLE_RETRY_MS] 后再试，直到扫成功。
+         */
+        private fun scheduleIdleRescan() {
+            mainHandler.removeCallbacksAndMessages(IDLE_RESCAN_TOKEN)
+            if (!visibleNow) return
+            if (SystemClock.elapsedRealtime() - lastScanAt <= rescanIntervalMs()) return
+            mainHandler.postAtTime({
+                if (!visibleNow) return@postAtTime
+                if (canRescanIdle()) {
+                    // 后台静默刷新：不清空当前列表、不重置当前索引
+                    rescan(lock = false, resetList = false)
+                    if (config.lockEnabled && !isScanningLock) {
+                        rescan(lock = true, resetList = false)
+                    }
+                } else {
+                    scheduleIdleRescan()
+                }
+            }, IDLE_RESCAN_TOKEN, SystemClock.uptimeMillis() + RESCAN_IDLE_RETRY_MS)
         }
 
         /** 取出预取的下一张；列表已变（重扫/切换图源）时丢弃。 */
@@ -2032,7 +2059,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                     }
                 }
             } else {
-                // 分区索引模式：只把一个分区的图片读进内存（42 万张时从上百 MB 降到几 MB）
+                // 分区索引模式：只把一个分区的图片读进内存（大图库可从上百 MB 降到几 MB）
                 if (config.shardPeriodMs > 0L && !shardMode) {
                     rescanShard(resetList)
                     return
@@ -2170,7 +2197,7 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         /** 分区索引最多沿用多久；超过就整库重建一次（图片新增/删除能被感知）。 */
         private val shardIndexMaxAgeMs: Long
-            get() = 24L * 60L * 60L * 1000L
+            get() = RESCAN_INTERVAL_MS
 
         /** 清空分区运行态；[clearIndex] 为真时连磁盘索引一起删（换图源时）。 */
         private fun resetShardState(clearIndex: Boolean) {
@@ -2488,7 +2515,14 @@ class MultiPictureWallpaperService : WallpaperService() {
         const val JUMP_THRESHOLD_PAGES = 0.5f
         const val JUMP_ANIM_MS = 320f
         /** 20 万级图库周期静默刷新间隔（10 分钟）。 */
-        const val RESCAN_INTERVAL_MS = 10 * 60_000L
+        /** 定时重扫间隔：24 小时（与图库张数无关，空闲时才真正执行）。 */
+        const val RESCAN_INTERVAL_MS = 24L * 60L * 60L * 1000L
+
+        /** 重扫前的空闲宽限：刚切完图这段时间内不抢 IO。 */
+        const val RESCAN_IDLE_GRACE_MS = 5_000L
+
+        /** 到期但当前正忙时的重试间隔。 */
+        const val RESCAN_IDLE_RETRY_MS = 30_000L
 
         /** 定时切图心跳间隔：防止 uptime 被系统冻结后定时器彻底失效。 */
         const val HEARTBEAT_MS = 15_000L
@@ -2534,6 +2568,9 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         /** 心跳任务的 token（与自动切换分开，避免互相取消）。 */
         private val HEARTBEAT_TOKEN = Any()
+
+        /** 空闲重扫任务的 token。 */
+        private val IDLE_RESCAN_TOKEN = Any()
 
         /**
          * 倒影带在羽化端额外外扩的像素数：这段区域内渐变已经 CLAMP 到 alpha 0，
