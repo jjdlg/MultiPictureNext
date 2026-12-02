@@ -449,6 +449,7 @@ class MultiPictureWallpaperService : WallpaperService() {
         }
 
         override fun onDestroy() {
+            mainHandler.removeCallbacksAndMessages(HEARTBEAT_TOKEN)
             service.unregisterComponentCallbacks(memoryCallback)
             prefs.unregisterOnSharedPreferenceChangeListener(this)
             unregisterPowerSaveReceiver()
@@ -755,6 +756,30 @@ class MultiPictureWallpaperService : WallpaperService() {
                     scheduleAutoSwitch()
                 }
             }, AUTO_SWITCH_TOKEN, SystemClock.uptimeMillis() + delay)
+            armHeartbeat()
+        }
+
+        /**
+         * 定时切图心跳。
+         *
+         * `postAtTime` 用的是 uptimeMillis：息屏 Doze、MIUI/HyperOS 的进程冻结或省电策略
+         * 都可能把整个 Handler 挂住，醒来后就不再切图（「超过设定时间还没切换」）。
+         * 这里每 15 秒回一次头，用 elapsedRealtime 判断是否已超时，超时立刻补切一张。
+         */
+        private fun armHeartbeat() {
+            mainHandler.removeCallbacksAndMessages(HEARTBEAT_TOKEN)
+            if (!visibleNow || config.intervalMs <= 0L) return
+            mainHandler.postAtTime({
+                if (!visibleNow) return@postAtTime
+                val interval = config.intervalMs
+                if (interval > 0L && SystemClock.elapsedRealtime() - lastSwitchAt >= interval) {
+                    advanceImage()
+                    drawFrame(force = true)
+                    scheduleAutoSwitch()
+                } else {
+                    armHeartbeat()
+                }
+            }, HEARTBEAT_TOKEN, SystemClock.uptimeMillis() + HEARTBEAT_MS)
         }
 
         private fun currentDisplayIndex(listSize: Int, baseIndex: Int, x: Float): Int {
@@ -2059,6 +2084,14 @@ class MultiPictureWallpaperService : WallpaperService() {
                         scan = result
                         // 与 onVisibilityChanged 统一使用 elapsedRealtime 时钟基准
                         lastScanAt = SystemClock.elapsedRealtime()
+                        (result as? ScanResult.Success)?.images?.size?.let { total ->
+                            if (total > 0) {
+                                prefs.edit()
+                                    .putInt(WallpaperPrefs.KEY_INDEXED_COUNT, total)
+                                    .putLong(WallpaperPrefs.KEY_INDEXED_AT, System.currentTimeMillis())
+                                    .apply()
+                            }
+                        }
                         // 进程重启后的首次扫描：续上上次显示的位置（找不到 key 时退回记录的序号）
                         if (!positionRestored) {
                             positionRestored = true
@@ -2174,7 +2207,9 @@ class MultiPictureWallpaperService : WallpaperService() {
             }
             scanHandler.post {
                 if (gen != scanGen) return@post
+                // totalCount <= 0 说明索引是旧版本写的（meta 里没有总张数），需要重建一次
                 val fresh = ShardIndex.isBuilt(service) &&
+                    ShardIndex.totalCount(service) > 0 &&
                     System.currentTimeMillis() - ShardIndex.builtAt(service) in 0 until shardIndexMaxAgeMs
                 val ready = fresh || ShardIndex.build(
                     context = service,
@@ -2259,7 +2294,16 @@ class MultiPictureWallpaperService : WallpaperService() {
             pageOverrides.clear()
             clearPendingPage()
             publishShardStats(position = currentIndex)
+            val total = ShardIndex.totalCount(service)
+            if (total > 0) {
+                prefs.edit()
+                    .putInt(WallpaperPrefs.KEY_INDEXED_COUNT, total)
+                    .putLong(WallpaperPrefs.KEY_INDEXED_AT, System.currentTimeMillis())
+                    .apply()
+            }
             scheduleFrame()
+            // 分区列表是异步装载的：装载完成后必须重排定时器，否则会一直停在当前这张
+            scheduleAutoSwitch()
         }
 
         /** 洗牌得到一轮分区访问顺序；只保留真正有内容的分区。 */
@@ -2446,6 +2490,9 @@ class MultiPictureWallpaperService : WallpaperService() {
         /** 20 万级图库周期静默刷新间隔（10 分钟）。 */
         const val RESCAN_INTERVAL_MS = 10 * 60_000L
 
+        /** 定时切图心跳间隔：防止 uptime 被系统冻结后定时器彻底失效。 */
+        const val HEARTBEAT_MS = 15_000L
+
         /** 解码失败后的退避重试窗口（ms）：窗口内不重试，窗口外重新尝试，避免永久黑名单。 */
         const val DECODE_RETRY_MS = 4_000L
 
@@ -2484,6 +2531,9 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         /** mainHandler.postAtTime token，用于取消自动切换任务。 */
         val AUTO_SWITCH_TOKEN = Any()
+
+        /** 心跳任务的 token（与自动切换分开，避免互相取消）。 */
+        private val HEARTBEAT_TOKEN = Any()
 
         /**
          * 倒影带在羽化端额外外扩的像素数：这段区域内渐变已经 CLAMP 到 alpha 0，

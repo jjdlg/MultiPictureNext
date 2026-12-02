@@ -61,6 +61,17 @@ object ShardIndex {
 
     fun isBuilt(context: Context): Boolean = builtAt(context) > 0L
 
+    /** 建索引时统计到的图片总张数；-1 表示还没有索引。 */
+    fun totalCount(context: Context): Int {
+        val f = File(dir(context), META_NAME)
+        if (!f.exists()) return -1
+        return runCatching {
+            f.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                lines.mapNotNull { it.substringAfter('=').toIntOrNull() }.lastOrNull() ?: -1
+            }
+        }.getOrDefault(-1)
+    }
+
     /** 某个分区是否已有索引文件。 */
     fun hasShard(context: Context, shard: Int): Boolean =
         shard in 0 until SHARDS && shardFile(context, shard).length() > 0L
@@ -123,7 +134,10 @@ object ShardIndex {
             for (w in writers) runCatching { w?.close() }
         }
         runCatching {
-            File(dir(context), META_NAME).writeText("builtAt=${System.currentTimeMillis()}\n", Charsets.UTF_8)
+            File(dir(context), META_NAME).writeText(
+                "builtAt=${System.currentTimeMillis()}\ntotal=$total\n",
+                Charsets.UTF_8,
+            )
         }
         return total > 0
     }

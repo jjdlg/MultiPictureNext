@@ -163,6 +163,12 @@ object WallpaperPrefs {
     /** 下次轮换的墙上时间（System.currentTimeMillis），0 表示分区模式未启用。 */
     const val KEY_SHARD_NEXT_AT = "shard_next_at"
 
+    // ---- 图片数量缓存（避免每次进设置页都全库扫一遍） ----
+    /** 上次统计到的图片张数；-1 表示还没统计过。 */
+    const val KEY_INDEXED_COUNT = "indexed_count"
+    /** 上次统计的时间（System.currentTimeMillis）。 */
+    const val KEY_INDEXED_AT = "indexed_at"
+
     const val KEY_TRANSITION_DURATION = "transition_duration"
     const val KEY_SCREEN_TRANSITION = "screen_transition"
     const val KEY_REFLECTION = "show_reflection"

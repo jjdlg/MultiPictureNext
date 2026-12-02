@@ -28,7 +28,9 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +67,7 @@ import com.multipicture.next.util.WallpaperLauncher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.FloatingNavigationBar
@@ -78,6 +81,9 @@ import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import java.io.File
@@ -120,13 +126,43 @@ fun SettingsScreen(resumeTick: Int) {
     // 应用内文件夹选择器显示状态：null=不显示，false=主图源，true=锁屏图源
     var showFolderPicker by remember { mutableStateOf<Boolean?>(null) }
 
-    // 概览卡片统计：流式扫描，20 万级图片也不会一次性阻塞
+    // 概览卡片统计：默认直接读服务/上次统计缓存的张数，**不再每次进页面都全库扫一遍**；
+    // 需要最新数字时由用户点「重新统计图片数量」触发一次流式统计，结果写回缓存。
     val mainFolder = prefs.getString(WallpaperPrefs.KEY_FOLDER_PATH, null)
         ?: prefs.getString(WallpaperPrefs.KEY_FOLDER_URI, null)
-    val indexedCount by rememberIndexedCount(
-        folderLabel = mainFolder,
-        refreshKey = folderRefresh + resumeTick * 1000 + permissionRefresh * 7,
-    )
+    var manualScanTick by rememberSaveable { mutableIntStateOf(0) }
+    var indexedCount by remember(mainFolder, folderRefresh) {
+        mutableIntStateOf(if (mainFolder == null) 0 else prefs.getInt(WallpaperPrefs.KEY_INDEXED_COUNT, -1))
+    }
+    var indexedAt by remember(mainFolder, folderRefresh) {
+        mutableLongStateOf(prefs.getLong(WallpaperPrefs.KEY_INDEXED_AT, 0L))
+    }
+    var scanning by remember(mainFolder, folderRefresh) { mutableStateOf(false) }
+    LaunchedEffect(manualScanTick) {
+        if (manualScanTick == 0 || mainFolder == null) return@LaunchedEffect
+        scanning = true
+        indexedCount = -1
+        var seen = 0
+        val recursive = prefs.getBoolean(WallpaperPrefs.KEY_RECURSIVE, WallpaperPrefs.DEFAULT_RECURSIVE)
+        withContext(Dispatchers.IO) {
+            FolderScanner.countStreaming(
+                context = context,
+                folderUri = prefs.getString(WallpaperPrefs.KEY_FOLDER_URI, null)?.let { android.net.Uri.parse(it) },
+                folderPath = prefs.getString(WallpaperPrefs.KEY_FOLDER_PATH, null),
+                recursive = recursive,
+                isCancelled = { false },
+                onProgress = { seen = it },
+            )
+        }
+        val now = System.currentTimeMillis()
+        indexedCount = seen
+        indexedAt = now
+        scanning = false
+        prefs.edit {
+            putInt(WallpaperPrefs.KEY_INDEXED_COUNT, seen)
+            putLong(WallpaperPrefs.KEY_INDEXED_AT, now)
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
@@ -167,6 +203,9 @@ fun SettingsScreen(resumeTick: Int) {
                     scrollConnection = scrollConnection,
                     active = wallpaperActive,
                     indexedCount = indexedCount,
+                    indexedAt = indexedAt,
+                    scanning = scanning,
+                    onManualScan = { manualScanTick++ },
                     storageLevel = storageLevel,
                     resumeTick = resumeTick,
                     permissionRefresh = permissionRefresh,
@@ -252,6 +291,9 @@ private fun OverviewTab(
     scrollConnection: NestedScrollConnection,
     active: Boolean,
     indexedCount: Int,
+    indexedAt: Long,
+    scanning: Boolean,
+    onManualScan: () -> Unit,
     storageLevel: StorageAccess.Level,
     resumeTick: Int,
     permissionRefresh: Int,
@@ -341,6 +383,18 @@ private fun OverviewTab(
                 ) { checked ->
                     if (checked) R.string.pref_recursive_summary_on else R.string.pref_recursive_summary_off
                 }
+                ArrowPreference(
+                    title = stringResource(R.string.pref_manual_scan),
+                    summary = when {
+                        scanning -> stringResource(R.string.pref_manual_scan_summary_running)
+                        indexedAt > 0L -> stringResource(
+                            R.string.pref_manual_scan_summary_done,
+                            SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(indexedAt)),
+                        )
+                        else -> stringResource(R.string.pref_manual_scan_summary)
+                    },
+                    onClick = onManualScan,
+                )
             }
         }
 
@@ -945,43 +999,6 @@ private fun formatShardRemaining(ms: Long): String {
         totalSeconds >= 3600L -> "${totalSeconds / 3600L} 小时 ${(totalSeconds % 3600L) / 60L} 分"
         totalSeconds >= 60L -> "${totalSeconds / 60L} 分"
         else -> "${totalSeconds} 秒"
-    }
-}
-
-/**
- * 概览卡片用的图片数量：IO 线程流式统计，`-1` 表示正在索引，`>=0` 为已知数量。
- * 20 万级目录下也不会一次性读进内存或在主线程阻塞。
- */
-@Composable
-private fun rememberIndexedCount(folderLabel: String?, refreshKey: Int): State<Int> {
-    val context = LocalContext.current
-    val prefs = remember { WallpaperPrefs.prefs(context) }
-    return produceState(
-        initialValue = if (folderLabel == null) 0 else -1,
-        folderLabel,
-        refreshKey,
-    ) {
-        if (folderLabel == null) {
-            value = 0
-            return@produceState
-        }
-        value = -1
-        var seen = 0
-        val recursive = prefs.getBoolean(WallpaperPrefs.KEY_RECURSIVE, WallpaperPrefs.DEFAULT_RECURSIVE)
-        launch(Dispatchers.IO) {
-            FolderScanner.countStreaming(
-                context = context,
-                folderUri = prefs.getString(WallpaperPrefs.KEY_FOLDER_URI, null)?.let { android.net.Uri.parse(it) },
-                folderPath = prefs.getString(WallpaperPrefs.KEY_FOLDER_PATH, null),
-                recursive = recursive,
-                isCancelled = { false },
-                onProgress = { count ->
-                    seen = count
-                    value = count
-                },
-            )
-            value = seen
-        }.join()
     }
 }
 

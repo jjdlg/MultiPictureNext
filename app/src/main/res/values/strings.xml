@@ -89,6 +89,10 @@
 
     <!-- 关于 -->
     <string name="group_about">关于</string>
+    <string name="pref_manual_scan">重新统计图片数量</string>
+    <string name="pref_manual_scan_summary">按当前图库重新数一遍，统计结果会被记住</string>
+    <string name="pref_manual_scan_summary_running">正在统计…</string>
+    <string name="pref_manual_scan_summary_done">上次统计：%1$s</string>
     <string name="pref_version">版本</string>
 
     <!-- 顶部状态卡片 -->
