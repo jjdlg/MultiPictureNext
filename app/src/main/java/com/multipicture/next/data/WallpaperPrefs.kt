@@ -169,6 +169,14 @@ object WallpaperPrefs {
     /** 上次统计的时间（System.currentTimeMillis）。 */
     const val KEY_INDEXED_AT = "indexed_at"
 
+    /**
+     * 上次成功切图的墙上时间（System.currentTimeMillis）。
+     *
+     * 用它而不是 elapsedRealtime 记录，是为了让「进程被杀 / 被系统重建」后
+     * 也能算出「已经过了多久」，重建引擎时不会从头重新计时。
+     */
+    const val KEY_LAST_SWITCH_WALL = "last_switch_wall"
+
     const val KEY_TRANSITION_DURATION = "transition_duration"
     const val KEY_SCREEN_TRANSITION = "screen_transition"
     const val KEY_REFLECTION = "show_reflection"

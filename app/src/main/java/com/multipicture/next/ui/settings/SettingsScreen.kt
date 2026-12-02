@@ -321,6 +321,14 @@ private fun OverviewTab(
     }
     // 分区索引运行态：服务把它们写进偏好，这里每秒读一次，展示「分区 7/24 · 本区 321/17,482 · 58 分后轮换」
     val shardStatus by rememberShardStatus(resumeTick)
+    // 运行态诊断：上次切图距今多久。定时器若被系统冻住，这个数字会一直涨，便于判断「到底有没有在切」
+    val lastSwitchWall by rememberLastSwitchWall(resumeTick)
+    val switchLine = if (lastSwitchWall <= 0L) {
+        null
+    } else {
+        val ago = (System.currentTimeMillis() - lastSwitchWall).coerceAtLeast(0L)
+        stringResource(R.string.card_switch_line, formatElapsed(ago))
+    }
     val shardLine = shardStatus?.let { st ->
         if (st.nextAtMs <= 0L || st.size <= 0) {
             null
@@ -355,6 +363,7 @@ private fun OverviewTab(
                     if (lockIndependent) R.string.card_stat_lock_on else R.string.card_stat_lock_off,
                 ),
                 shardLine = shardLine,
+                switchLine = switchLine,
                 onApply = {
                     if (!WallpaperLauncher.open(context)) {
                         context.toast(R.string.toast_wallpaper_picker_unavailable)
@@ -421,6 +430,7 @@ private fun StatusBanner(
     intervalText: String,
     lockText: String,
     shardLine: String?,
+    switchLine: String?,
     onApply: () -> Unit,
 ) {
     val scheme = MiuixTheme.colorScheme
@@ -495,6 +505,17 @@ private fun StatusBanner(
                 modifier = Modifier.padding(top = 9.dp),
                 style = MiuixTheme.textStyles.footnote1,
                 color = bodyColor.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        if (switchLine != null) {
+            Text(
+                text = switchLine,
+                modifier = Modifier.padding(top = if (shardLine != null) 2.dp else 9.dp),
+                style = MiuixTheme.textStyles.footnote1,
+                color = bodyColor.copy(alpha = 0.7f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -693,32 +714,22 @@ private fun FolderPreference(refreshKey: Int, lock: Boolean, onClick: () -> Unit
     val pathKey = if (lock) WallpaperPrefs.KEY_LOCK_FOLDER_PATH else WallpaperPrefs.KEY_FOLDER_PATH
     val prefs = remember { WallpaperPrefs.prefs(context) }
 
-    val summary by produceState(initialValue = emptySummary, refreshKey) {
+    // 不再为了显示一行摘要去扫全库：路径直接读偏好，张数读上次统计的缓存
+    val summary = remember(refreshKey, lock) {
         val folderPath = prefs.getString(pathKey, null)
-            ?: prefs.getString(uriKey, null) // fallback for entries saved before in-app picker
-        if (folderPath == null) {
-            value = emptySummary
-            return@produceState
+            ?: prefs.getString(uriKey, null) // 兼容早期用系统选择器保存的条目
+        when {
+            folderPath == null -> emptySummary
+            lock -> folderPath
+            else -> {
+                val cached = prefs.getInt(WallpaperPrefs.KEY_INDEXED_COUNT, -1)
+                if (cached > 0) {
+                    context.getString(R.string.pref_folder_summary_count, folderPath, cached)
+                } else {
+                    folderPath
+                }
+            }
         }
-        val label = folderPath
-        value = context.getString(R.string.pref_folder_summary_scanning, label)
-
-        val recursive = prefs.getBoolean(WallpaperPrefs.KEY_RECURSIVE, WallpaperPrefs.DEFAULT_RECURSIVE)
-        var seen = 0
-        launch(Dispatchers.IO) {
-            FolderScanner.countStreaming(
-                context = context,
-                folderUri = prefs.getString(uriKey, null)?.let { android.net.Uri.parse(it) },
-                folderPath = folderPath,
-                recursive = recursive,
-                isCancelled = { false },
-                onProgress = { count ->
-                    seen = count
-                    value = context.getString(R.string.pref_folder_summary_scanning_count, label, count)
-                },
-            )
-            value = context.getString(R.string.pref_folder_summary_count, label, seen)
-        }.join()
     }
 
     ArrowPreference(
@@ -993,6 +1004,34 @@ private fun rememberShardStatus(refreshKey: Int): State<ShardStatus?> {
 }
 
 /** 把「还有多久轮换」格式化成人话。 */
+/**
+ * 上次切图的墙上时间（毫秒），每秒刷新一次。
+ *
+ * 状态卡用它显示「上次切图 x 前」：如果这个数字一直涨、早已超过切换间隔，
+ * 说明定时器确实没跑（被系统冻结 / 心跳没续上），而不是「切了但没看出来」。
+ */
+@Composable
+private fun rememberLastSwitchWall(refreshKey: Int): State<Long> {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    return produceState(initialValue = prefs.getLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, 0L), refreshKey) {
+        while (true) {
+            value = prefs.getLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, 0L)
+            delay(1000L)
+        }
+    }
+}
+
+/** 把毫秒差格式化成「x 秒 / x 分 / x 小时」的短文案。 */
+private fun formatElapsed(ms: Long): String {
+    val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
+    return when {
+        totalSeconds >= 3600L -> "${totalSeconds / 3600L} 小时 ${(totalSeconds % 3600L) / 60L} 分"
+        totalSeconds >= 60L -> "${totalSeconds / 60L} 分"
+        else -> "${totalSeconds} 秒"
+    }
+}
+
 private fun formatShardRemaining(ms: Long): String {
     val totalSeconds = (ms.coerceAtLeast(0L)) / 1000L
     return when {

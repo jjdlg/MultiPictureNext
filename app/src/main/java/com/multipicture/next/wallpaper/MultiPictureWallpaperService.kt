@@ -279,6 +279,9 @@ class MultiPictureWallpaperService : WallpaperService() {
         /** 待提交目标的记录时间（elapsedRealtime），配合 [PENDING_TIMEOUT_MS] 做看门狗。 */
         private var pendingSince = 0L
 
+        /** 引擎是否仍然存活；onDestroy 置 false，用来终止心跳续命。 */
+        private var engineAlive = true
+
         /**
          * 每屏一图模式下“某一屏被单独换过图”的覆盖表：page -> 图片下标。
          *
@@ -444,11 +447,14 @@ class MultiPictureWallpaperService : WallpaperService() {
             registerPowerSaveReceiver()
             refreshDisplaySize()
             applySquareSurfaceFix()
+            restoreLastSwitchClock()
             rescan(lock = false, resetList = true)
             rescan(lock = true, resetList = true)
+            armHeartbeat()
         }
 
         override fun onDestroy() {
+            engineAlive = false
             mainHandler.removeCallbacksAndMessages(HEARTBEAT_TOKEN)
             mainHandler.removeCallbacksAndMessages(IDLE_RESCAN_TOKEN)
             service.unregisterComponentCallbacks(memoryCallback)
@@ -487,6 +493,7 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         override fun onVisibilityChanged(visible: Boolean) {
             visibleNow = visible
+            armHeartbeat()
             if (visible) {
                 animating = false
                 shownX = rawX
@@ -763,18 +770,40 @@ class MultiPictureWallpaperService : WallpaperService() {
          */
         private fun armHeartbeat() {
             mainHandler.removeCallbacksAndMessages(HEARTBEAT_TOKEN)
-            if (!visibleNow || config.intervalMs <= 0L) return
+            if (!engineAlive) return
             mainHandler.postAtTime({
-                if (!visibleNow) return@postAtTime
-                val interval = config.intervalMs
-                if (interval > 0L && SystemClock.elapsedRealtime() - lastSwitchAt >= interval) {
-                    advanceImage()
-                    drawFrame(force = true)
-                    scheduleAutoSwitch()
-                } else {
-                    armHeartbeat()
+                if (!engineAlive) return@postAtTime
+                if (visibleNow) {
+                    val interval = config.intervalMs
+                    if (interval > 0L && SystemClock.elapsedRealtime() - lastSwitchAt >= interval) {
+                        advanceImage()
+                        drawFrame(force = true)
+                        scheduleAutoSwitch()
+                    }
                 }
+                // 心跳永不自己停：引擎活着就一直续，避免某次「不可见」把它掐死后彻底失效
+                armHeartbeat()
             }, HEARTBEAT_TOKEN, SystemClock.uptimeMillis() + HEARTBEAT_MS)
+        }
+
+        /**
+         * 用上次切图的墙上时间恢复计时起点。
+         *
+         * 进程被 LMK 回收、壁纸重新绑定时 elapsedRealtime 会重置成“刚刚”，
+         * 于是每重建一次就重新等一个间隔——大图库频繁重建时就会表现为“永远不切”。
+         */
+        private fun restoreLastSwitchClock() {
+            val wall = prefs.getLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, 0L)
+            if (wall <= 0L) return
+            val ago = (System.currentTimeMillis() - wall).coerceAtLeast(0L)
+            lastSwitchAt = SystemClock.elapsedRealtime() - ago
+        }
+
+        /** 记录本次切图的墙上时间，供进程重建后续上计时。 */
+        private fun rememberSwitchClock() {
+            prefs.edit()
+                .putLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, System.currentTimeMillis())
+                .apply()
         }
 
         private fun currentDisplayIndex(listSize: Int, baseIndex: Int, x: Float): Int {
@@ -867,6 +896,7 @@ class MultiPictureWallpaperService : WallpaperService() {
             rememberPosition(usingLock, targetBase)
             // 分区模式下同步刷新「本区进度」，设置页状态卡据此显示 321/17,482
             if (shardMode && !usingLock) publishShardStats(position = targetBase)
+            if (!usingLock) rememberSwitchClock()
             beginTransition(oldPic)
         }
 
@@ -1319,6 +1349,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                 pageOverrides[page] = target
                 clearPendingPage()
                 rememberPosition(false, target)
+                rememberSwitchClock()
                 drawFrame(force = true)
             } else {
                 pendingPage = page
