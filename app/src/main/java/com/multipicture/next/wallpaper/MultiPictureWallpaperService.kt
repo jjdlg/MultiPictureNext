@@ -121,6 +121,15 @@ class MultiPictureWallpaperService : WallpaperService() {
         private var surfaceH = 0
         private var surfaceReady = false
         private var visibleNow = false
+
+        /**
+         * 本引擎实例建立后是否经历过「不可见 / 表面销毁」。
+         *
+         * 新建引擎只是把恢复出来的那张图重新画一遍，此时补切是多余的：
+         * 点亮瞬间会先看到恢复图、紧接着又换成下一张（若系统同时建了多个实例，每个各补切一次，
+         * 就是用户反馈的「点亮后锁屏壁纸快速闪好几张」）。
+         */
+        private var everHidden = false
         private var isLockScreen = false
         private var useHardwareCanvas = true
         private var squareFixApplied = false
@@ -496,6 +505,7 @@ class MultiPictureWallpaperService : WallpaperService() {
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
             surfaceReady = false
+            everHidden = true
             stopFrames()
             super.onSurfaceDestroyed(holder)
         }
@@ -513,6 +523,7 @@ class MultiPictureWallpaperService : WallpaperService() {
                 onBecameVisible()
                 scheduleAutoSwitch()
             } else {
+                everHidden = true
                 stopFrames()
             }
         }
@@ -790,8 +801,18 @@ class MultiPictureWallpaperService : WallpaperService() {
         private fun onBecameVisible() {
             if (config.intervalMs <= 0L) return
             if (!surfaceReady) return
+            // 引擎新建后的第一次可见不是「回来」，而是恢复：画面本身就是用户离开前那张，
+            // 此时补切只会让点亮瞬间莫名其妙换一张。顺手把计时起点对齐到此刻，
+            // 否则 5 秒后的节拍器会拿着几个小时前的旧时间戳立刻补切。
+            if (!everHidden) {
+                rememberSwitchClock()
+                return
+            }
             val now = System.currentTimeMillis()
-            val base = if (lastSwitchWall > 0L) lastSwitchWall else now
+            // 多个引擎实例并存时各自的 lastSwitchWall 可能还是旧值，取持久值兜底，
+            // 避免一个实例刚切完、另一个实例又补切一次。
+            val persisted = prefs.getLong(WallpaperPrefs.KEY_LAST_SWITCH_WALL, 0L)
+            val base = maxOf(lastSwitchWall, persisted).takeIf { it > 0L } ?: now
             val elapsed = now - base
             val gate = if (config.returnSwitch) RETURN_MIN_INTERVAL_MS else config.intervalMs
             if (elapsed < gate) return

@@ -54,11 +54,15 @@ gradlew.bat assembleRelease --console=plain
 6. **顶栏**：`TopAppBar` 必须不透明或叠 90% surface 兜底；半透明遮罩会让大标题区的卡片文字透出来。
 7. **`WallpaperConfig` 只有 `load()` 一处构造**——加字段要同步改 `load()`。
 8. 服务里没有 ktx 的 `edit { }` 扩展，写偏好用 `prefs.edit().putX(...).apply()`。
+9. **引擎新建后的首次可见不做补切**：`everHidden == false` 时 `onBecameVisible()` 只把计时起点对齐到此刻并直接返回。
+   系统长时间息屏会回收进程、点亮时重建引擎，每个实例都补切一次就是「点亮后连闪好几张」；
+   同时 `base` 取 `maxOf(lastSwitchWall, prefs 持久值)`，避免多实例各自补切。
 
 ## 4. 已验证的语义（别再"修"回去）
 
 - **自动切换**：离屏只累计时间不换图；回桌面时 `onBecameVisible()` 判断
-  `elapsed >= interval`（开关「回到桌面就换一张」时为 `>= 60s`）就补切一次；两个分支都受 60 秒节流。
+  `elapsed >= interval`（开关「回到桌面就换一张」时为 `>= 60s`）就补切一次；两个分支都受 60 秒节流；
+  引擎新建后的首次可见只恢复画面、不补切（见不变量 9）。
 - **双击**：以 `ACTION_DOWN` 判定（HyperOS 桌面不一定派发 `ACTION_UP`），冷却 `SWITCH_COOLDOWN_MS = 1200ms`。
 - **分区索引**：24 区按位置哈希，按时间（30 分钟 / 1 小时 / 3 小时 / 6 小时）轮换，区内洗牌袋不重样；索引损坏自动回退整库模式。
 - **重启续位**：`last_shown_key` / `last_shown_index` 落盘，进程被回收后按 key 找回当前图。
