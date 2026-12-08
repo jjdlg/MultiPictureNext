@@ -145,7 +145,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 最新版本 | `v0.1.18`（`versionCode 19`，约 2.3 MB） |
+| 最新版本 | `v0.1.19`（`versionCode 20`，约 2.3 MB） |
 | 包名 | `com.multipicture.next` |
 | 安装要求 | Android 13 及以上（`minSdk 33`），无 CPU 架构限制 |
 | 签名 | 项目正式证书，V1 / V2 / V3 全签名，可覆盖升级 |

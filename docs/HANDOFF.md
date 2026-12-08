@@ -4,7 +4,7 @@
 
 ## 0. 一句话现状
 
-`MultiPicture Next` v0.1.18（`versionCode 19`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
+`MultiPicture Next` v0.1.19（`versionCode 20`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
 Kotlin 2.4.20 + Compose + Miuix 0.9.4（`miuix-ui` / `miuix-preference` / `miuix-icons` / `miuix-blur`），
 AGP 9.5.3，R8 开启（`isMinifyEnabled` / `isShrinkResources` = true，APK ≈ 2.3 MB）。
 
