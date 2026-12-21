@@ -210,12 +210,19 @@ fun SettingsScreen(resumeTick: Int) {
                         contentDescription = label,
                     )
                 }
-                GlassNavigationBar(
-                    items = navItems,
-                    selectedIndex = tabIndex,
-                    onSelect = { tabIndex = it },
-                    backdrop = backdrop,
-                )
+                // 悬浮底栏保持紧凑胶囊（约旧版 3×66dp 内容宽度），不铺满整屏
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    GlassNavigationBar(
+                        items = navItems,
+                        selectedIndex = tabIndex,
+                        onSelect = { tabIndex = it },
+                        backdrop = backdrop,
+                        modifier = Modifier.width(240.dp),
+                    )
+                }
             },
         ) { innerPadding ->
             val contentPadding = PaddingValues(

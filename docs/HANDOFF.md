@@ -4,7 +4,7 @@
 
 ## 0. 一句话现状
 
-`MultiPicture Next` v0.1.20（`versionCode 21`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
+`MultiPicture Next` v0.1.21（`versionCode 22`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
 Kotlin 2.5.0 + Compose + Miuix 0.9.5-rc06（`miuix-ui` / `miuix-preference` / `miuix-blur` / `miuix-material` / `miuix-glass` / `miuix-icons-symbol`），
 AGP 9.5.3，R8 开启（`isMinifyEnabled` / `isShrinkResources` = true，APK ≈ 2.4 MB）。
 
@@ -52,6 +52,7 @@ gradlew.bat assembleRelease --console=plain
    否则 `saveLayer` 取整 + 非抗锯齿遮罩会在羽化端留一条横线（v0.1.x 反复踩过）。
 5. **`failed` 不是永久黑名单**：失败只记时间戳，`DECODE_RETRY_MS` 后重试；`lastDrawnPic` 不要置空（黑屏来源）。
 6. **顶栏/底栏**：顶栏用 `GlassTopAppBar`（`progressiveBlur = true` + `LayerBackdrop`），底栏用 `GlassNavigationBar`；
+   底栏在 `Box(fillMaxWidth, contentAlignment = Center)` 里固定 `Modifier.width(240.dp)`（组件自身会 `fillMaxWidth`，不改宽度就会铺满整屏，用户要紧凑胶囊）；
    两者与内容共用 `rememberLayerBackdrop(backgroundColor = surface)`（内容层挂 `Modifier.layerBackdrop(backdrop)`）。
    不要再自己叠半透明遮罩（会让大标题区的卡片文字透出来），也不要把顶栏改回 `TopAppBar`。
 7. **`WallpaperConfig` 只有 `load()` 一处构造**——加字段要同步改 `load()`。
