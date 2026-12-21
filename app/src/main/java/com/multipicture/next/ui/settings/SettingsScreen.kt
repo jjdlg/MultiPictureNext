@@ -7,8 +7,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.ArrayRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,29 +57,28 @@ import com.multipicture.next.BuildConfig
 import com.multipicture.next.R
 import com.multipicture.next.data.FolderScanner
 import com.multipicture.next.data.WallpaperPrefs
+import com.multipicture.next.data.TransitionMode
 import com.multipicture.next.util.StorageAccess
 import com.multipicture.next.util.WallpaperLauncher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.blur.BlendColorEntry
-import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.blur.ProgressiveBlur
-import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.blur.progressiveTextureBlur
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
-import androidx.compose.ui.graphics.RectangleShape
+import top.yukonga.miuix.kmp.glass.GlassNavigationBar
+import top.yukonga.miuix.kmp.glass.GlassNavigationItem
+import top.yukonga.miuix.kmp.glass.GlassTopAppBar
+import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Home
-import top.yukonga.miuix.kmp.icon.extended.Image
-import top.yukonga.miuix.kmp.icon.extended.Ok
-import top.yukonga.miuix.kmp.icon.extended.Replace
+import top.yukonga.miuix.kmp.icon.symbol.HomeScreen
+import top.yukonga.miuix.kmp.icon.symbol.Image
+import top.yukonga.miuix.kmp.icon.symbol.Ok
+import top.yukonga.miuix.kmp.icon.symbol.Replace
+import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.FloatingNavigationBar
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -89,7 +86,6 @@ import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
@@ -101,65 +97,18 @@ import top.yukonga.miuix.kmp.utils.overScrollVertical
 import java.io.File
 import java.text.NumberFormat
 
-/** 顶栏玻璃参数（对齐 HyperOS 4 的渐进模糊观感）。 */
+/** 液态玻璃开关：设备不支持 RuntimeShader 时自动退化为不透明表面。 */
 private const val GLASS_ENABLED = true
-private const val TOP_BAR_BLUR_RADIUS = 15f
-private const val TOP_BAR_BLUR_CURVE = 10f
-private const val TOP_BAR_SURFACE_ALPHA = 0.30f
 
 /**
- * 内容层采样器：内容容器挂 [layerBackdrop]，顶栏用 [progressiveTextureBlur] 取它的模糊结果。
- * 运行时不支持 RuntimeShader 时返回 null，顶栏退化为不透明 surface。
+ * 内容层采样器：内容容器挂 [layerBackdrop]，顶栏与悬浮底栏通过 miuix-glass 组件采样它的
+ * 模糊结果。运行时不支持 RuntimeShader 时返回 null，组件退化为普通表面。
  */
 @Composable
 private fun rememberGlassBackdrop(): LayerBackdrop? {
     if (!GLASS_ENABLED || !isRuntimeShaderSupported()) return null
     val surface = MiuixTheme.colorScheme.surface
-    return rememberLayerBackdrop {
-        drawRect(surface)
-        drawContent()
-    }
-}
-
-/**
- * 玻璃顶栏：底层是内容层的**渐进模糊**（上强下弱），上层是透明背景的 TopAppBar。
- * 折叠进度越高模糊层越实，未滚动时几乎全透明，让顶部柔光直接透出来。
- */
-@Composable
-private fun GlassTopBar(
-    backdrop: LayerBackdrop?,
-    scrollBehavior: ScrollBehavior,
-    content: @Composable () -> Unit,
-) {
-    Box {
-        // 底色：高不透明度 surface，保证在任何设备上都不会透出下方内容
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .background(MiuixTheme.colorScheme.surface.copy(alpha = if (backdrop != null) 0.90f else 1f)),
-        )
-        // 纹理：支持 RuntimeShader 时叠一层渐进模糊，让折叠后的顶栏有玻璃质感
-        if (backdrop != null) {
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .progressiveTextureBlur(
-                        backdrop = backdrop,
-                        shape = RectangleShape,
-                        gradient = ProgressiveBlur.Top.copy(curve = TOP_BAR_BLUR_CURVE),
-                        blurRadius = TOP_BAR_BLUR_RADIUS,
-                        colors = BlurDefaults.blurColors(
-                            blendColors = listOf(
-                                BlendColorEntry(
-                                    color = MiuixTheme.colorScheme.surface.copy(alpha = TOP_BAR_SURFACE_ALPHA),
-                                ),
-                            ),
-                        ),
-                    ),
-            )
-        }
-        content()
-    }
+    return rememberLayerBackdrop(backgroundColor = surface)
 }
 
 /** 底部导航的三个页面：概览 / 显示 / 切换。 */
@@ -172,7 +121,7 @@ private enum class SettingsTab(@StringRes val label: Int, @StringRes val largeTi
 /**
  * Miuix 设置主界面（HyperOS 风格三段式）。
  *
- * 结构：`Scaffold(topBar = TopAppBar(大标题折叠), bottomBar = FloatingNavigationBar)`，
+ * 结构：`Scaffold(topBar = GlassTopAppBar, bottomBar = GlassNavigationBar)`，
  * 内容按 Tab 拆成三条较短的 `LazyColumn`，每页只放 2～3 组设置，避免单页无限下拉；
  * 内容区通过 `innerPadding` 自动避让顶栏与底部悬浮胶囊导航（Miuix Scaffold 的 bottom padding
  * 已等于 bottomBar 的整体高度，所以这里不再叠加 navigationBars 高度）。
@@ -244,31 +193,29 @@ fun SettingsScreen(resumeTick: Int) {
             containerColor = Color.Transparent,
             topBar = {
                 val tab = SettingsTab.entries[tabIndex]
-                GlassTopBar(backdrop, scrollBehavior) {
-                    TopAppBar(
-                        title = stringResource(tab.label),
-                        largeTitle = stringResource(tab.largeTitle),
-                        color = if (backdrop != null) Color.Transparent else scheme.surface,
-                        scrollBehavior = scrollBehavior,
-                    )
-                }
+                GlassTopAppBar(
+                    title = stringResource(tab.label),
+                    largeTitle = stringResource(tab.largeTitle),
+                    scrollBehavior = scrollBehavior,
+                    backdrop = backdrop,
+                    progressiveBlur = true,
+                )
             },
             bottomBar = {
-                FloatingNavigationBar(
-                    color = scheme.surfaceContainer.copy(alpha = 0.92f),
-                    cornerRadius = 26.dp,
-                    horizontalOutSidePadding = 44.dp,
-                    shadowElevation = 2.dp,
-                ) {
-                    SettingsTab.entries.forEachIndexed { index, tab ->
-                        NavigationItem(
-                            selected = tabIndex == index,
-                            icon = tabIcon(tab),
-                            label = stringResource(tab.label),
-                            onClick = { tabIndex = index },
-                        )
-                    }
+                val navItems = SettingsTab.entries.map { tab ->
+                    val label = stringResource(tab.label)
+                    GlassNavigationItem(
+                        icon = tabIcon(tab),
+                        label = label,
+                        contentDescription = label,
+                    )
                 }
+                GlassNavigationBar(
+                    items = navItems,
+                    selectedIndex = tabIndex,
+                    onSelect = { tabIndex = it },
+                    backdrop = backdrop,
+                )
             },
         ) { innerPadding ->
             val contentPadding = PaddingValues(
@@ -479,11 +426,6 @@ private fun OverviewTab(
                     lock = false,
                     onClick = onPickFolder,
                 )
-                StoragePreferences(
-                    storageLevel = storageLevel,
-                    onRequestAllFiles = onRequestAllFiles,
-                    onRequestMediaOnly = onRequestMediaOnly,
-                )
                 PrefSwitch(
                     title = R.string.pref_recursive,
                     key = WallpaperPrefs.KEY_RECURSIVE,
@@ -491,6 +433,11 @@ private fun OverviewTab(
                 ) { checked ->
                     if (checked) R.string.pref_recursive_summary_on else R.string.pref_recursive_summary_off
                 }
+                StoragePreferences(
+                    storageLevel = storageLevel,
+                    onRequestAllFiles = onRequestAllFiles,
+                    onRequestMediaOnly = onRequestMediaOnly,
+                )
                 ArrowPreference(
                     title = stringResource(R.string.pref_manual_scan),
                     summary = when {
@@ -581,7 +528,7 @@ private fun StatusBanner(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = MiuixIcons.Ok,
+                    imageVector = MiuixIcons.Symbol.Ok.toImageVector(),
                     contentDescription = null,
                     modifier = Modifier.size(22.dp),
                     tint = accent,
@@ -695,6 +642,13 @@ private fun DisplayTab(
                     WallpaperPrefs.KEY_BACKGROUND,
                     WallpaperPrefs.DEFAULT_BACKGROUND,
                 )
+                ReflectionPreferences()
+            }
+        }
+
+        item { SmallTitle(text = stringResource(R.string.group_compat)) }
+        item {
+            SettingsCard {
                 PrefSwitch(
                     R.string.pref_auto_rotate,
                     WallpaperPrefs.KEY_EXIF,
@@ -705,7 +659,6 @@ private fun DisplayTab(
                     WallpaperPrefs.KEY_SQUARE_FIX,
                     WallpaperPrefs.defaultSquareFix,
                 ) { R.string.pref_square_fix_summary }
-                ReflectionPreferences()
             }
         }
 
@@ -729,6 +682,15 @@ private fun SwitchTab(
     lockFolderRefresh: Int,
     onPickLockFolder: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val prefs = remember { WallpaperPrefs.prefs(context) }
+    val transitionItems = stringArrayResource(R.array.transition_entries).toList()
+    var transitionIndex by remember {
+        mutableIntStateOf(
+            prefs.getInt(WallpaperPrefs.KEY_TRANSITION, WallpaperPrefs.DEFAULT_TRANSITION)
+                .coerceIn(0, transitionItems.lastIndex),
+        )
+    }
     SettingsPage(contentPadding, scrollConnection) {
         item { SmallTitle(text = stringResource(R.string.group_switch)) }
         item {
@@ -752,6 +714,12 @@ private fun SwitchTab(
                     WallpaperPrefs.DEFAULT_SHARD_PERIOD,
                     summaries = SHARD_PERIOD_SUMMARIES,
                 )
+            }
+        }
+
+        item { SmallTitle(text = stringResource(R.string.group_gesture)) }
+        item {
+            SettingsCard {
                 PrefSwitch(
                     title = R.string.pref_double_tap,
                     key = WallpaperPrefs.KEY_DOUBLE_TAP,
@@ -776,18 +744,23 @@ private fun SwitchTab(
         item { SmallTitle(text = stringResource(R.string.group_transition)) }
         item {
             SettingsCard {
-                PrefDropdown(
-                    R.string.pref_transition,
-                    R.array.transition_entries,
-                    WallpaperPrefs.KEY_TRANSITION,
-                    WallpaperPrefs.DEFAULT_TRANSITION,
+                WindowDropdownPreference(
+                    items = transitionItems,
+                    selectedIndex = transitionIndex,
+                    title = stringResource(R.string.pref_transition),
+                    onSelectedIndexChange = { idx ->
+                        transitionIndex = idx
+                        prefs.edit { putInt(WallpaperPrefs.KEY_TRANSITION, idx) }
+                    },
                 )
-                PrefDropdown(
-                    R.string.pref_transition_duration,
-                    R.array.duration_entries,
-                    WallpaperPrefs.KEY_TRANSITION_DURATION,
-                    WallpaperPrefs.DEFAULT_TRANSITION_DURATION,
-                )
+                if (transitionIndex != TransitionMode.NONE.ordinal) {
+                    PrefDropdown(
+                        R.string.pref_transition_duration,
+                        R.array.duration_entries,
+                        WallpaperPrefs.KEY_TRANSITION_DURATION,
+                        WallpaperPrefs.DEFAULT_TRANSITION_DURATION,
+                    )
+                }
                 PrefDropdown(
                     R.string.pref_screen_transition,
                     R.array.screen_transition_entries,
@@ -1188,51 +1161,8 @@ private fun Context.toast(@StringRes message: Int) {
 
 // ============================ 底部导航 ============================
 
-/**
- * 自绘导航项：Miuix 的 [top.yukonga.miuix.kmp.basic.FloatingNavigationBarItem] 只画图标且没有选中底座，
- * 这里改用「浅色药丸 + 主题色图标」的写法，选中态更柔和、层次更清楚。
- */
-@Composable
-private fun NavigationItem(
-    selected: Boolean,
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-) {
-    val scheme = MiuixTheme.colorScheme
-    val tint = if (selected) scheme.primary else scheme.onSurfaceContainer.copy(alpha = 0.45f)
-    val pill = if (selected) scheme.primary.copy(alpha = 0.12f) else Color.Transparent
-    Column(
-        modifier = Modifier
-            .size(width = 66.dp, height = 48.dp)
-            .clip(RoundedCornerShape(24.dp))
-            .background(pill)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            ),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            modifier = Modifier.size(20.dp),
-            tint = tint,
-        )
-        Text(
-            text = label,
-            modifier = Modifier.padding(top = 3.dp),
-            style = MiuixTheme.textStyles.footnote2,
-            color = tint,
-            maxLines = 1,
-        )
-    }
-}
-
 private fun tabIcon(tab: SettingsTab): ImageVector = when (tab) {
-    SettingsTab.OVERVIEW -> MiuixIcons.Home
-    SettingsTab.DISPLAY -> MiuixIcons.Image
-    SettingsTab.SWITCH -> MiuixIcons.Replace
+    SettingsTab.OVERVIEW -> MiuixIcons.Symbol.HomeScreen.toImageVector()
+    SettingsTab.DISPLAY -> MiuixIcons.Symbol.Image.toImageVector()
+    SettingsTab.SWITCH -> MiuixIcons.Symbol.Replace.toImageVector()
 }

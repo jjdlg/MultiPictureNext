@@ -4,9 +4,9 @@
 
 ## 0. 一句话现状
 
-`MultiPicture Next` v0.1.19（`versionCode 20`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
-Kotlin 2.4.20 + Compose + Miuix 0.9.4（`miuix-ui` / `miuix-preference` / `miuix-icons` / `miuix-blur`），
-AGP 9.5.3，R8 开启（`isMinifyEnabled` / `isShrinkResources` = true，APK ≈ 2.3 MB）。
+`MultiPicture Next` v0.1.20（`versionCode 21`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
+Kotlin 2.5.0 + Compose + Miuix 0.9.5-rc06（`miuix-ui` / `miuix-preference` / `miuix-blur` / `miuix-material` / `miuix-glass` / `miuix-icons-symbol`），
+AGP 9.5.3，R8 开启（`isMinifyEnabled` / `isShrinkResources` = true，APK ≈ 2.4 MB）。
 
 ## 1. 构建 / 安装 / 发版
 
@@ -38,7 +38,7 @@ gradlew.bat assembleRelease --console=plain
 | `data/FolderScanner.kt` | 流式扫描（`sink` 回调模式给分区索引用）、`ImageRef`（只存路径字符串，不存 `File`） |
 | `data/ShardIndex.kt` | 24 分区索引落盘（`files/shard_index/sN.idx` + `meta.txt`） |
 | `data/WallpaperPrefs.kt` | 所有开关的 key / 默认值 / `WallpaperConfig`（唯一构造点是 `load()`） |
-| `ui/settings/SettingsScreen.kt`（约 1000 行） | 三 Tab（概览/显示/切换）、玻璃顶栏、状态大卡、各类 preference |
+| `ui/settings/SettingsScreen.kt`（约 1170 行） | 三 Tab（概览/显示/切换）、`GlassTopAppBar` 玻璃顶栏、`GlassNavigationBar` 悬浮玻璃底栏、状态大卡、各类 preference |
 | `util/WallpaperLauncher.kt` | 四级降级链打开系统壁纸选择器 |
 
 ## 3. 不能破坏的不变量
@@ -51,7 +51,9 @@ gradlew.bat assembleRelease --console=plain
 4. **倒影**：`drawMirrorBand` 的边界必须按像素取整（镜面端向外、羽化端向内）再外扩 `MIRROR_EDGE_PAD`，
    否则 `saveLayer` 取整 + 非抗锯齿遮罩会在羽化端留一条横线（v0.1.x 反复踩过）。
 5. **`failed` 不是永久黑名单**：失败只记时间戳，`DECODE_RETRY_MS` 后重试；`lastDrawnPic` 不要置空（黑屏来源）。
-6. **顶栏**：`TopAppBar` 必须不透明或叠 90% surface 兜底；半透明遮罩会让大标题区的卡片文字透出来。
+6. **顶栏/底栏**：顶栏用 `GlassTopAppBar`（`progressiveBlur = true` + `LayerBackdrop`），底栏用 `GlassNavigationBar`；
+   两者与内容共用 `rememberLayerBackdrop(backgroundColor = surface)`（内容层挂 `Modifier.layerBackdrop(backdrop)`）。
+   不要再自己叠半透明遮罩（会让大标题区的卡片文字透出来），也不要把顶栏改回 `TopAppBar`。
 7. **`WallpaperConfig` 只有 `load()` 一处构造**——加字段要同步改 `load()`。
 8. 服务里没有 ktx 的 `edit { }` 扩展，写偏好用 `prefs.edit().putX(...).apply()`。
 9. **引擎新建后的首次可见不做补切**：`everHidden == false` 时 `onBecameVisible()` 只把计时起点对齐到此刻并直接返回。
@@ -80,5 +82,14 @@ gradlew.bat assembleRelease --console=plain
 ## 6. 还可以做
 
 - 3D 屏间过渡（cube / bookshelf 等，参考旧项目 GL 实现，Canvas 下需要 Matrix3D 近似）。
-- 玻璃底栏（`LiquidGlassNavigationBar` 那套），目前只做了顶栏。
 - 英文文案 / 多语言；`CONTRIBUTING` 与 issue 模板。
+
+## 7. Miuix 0.9.5 升级备忘
+
+- `miuix-core` 0.9.5-rc06 里的 `MiuixIcons` 只剩 `Symbol` 子类；旧的 `miuix-icons`（extended，最新仅 0.9.5-rc02）
+  引用了已不存在的 `MiuixIcons$Regular`，开 R8 会直接报 `Missing class top.yukonga.miuix.kmp.icon.MiuixIcons$Regular`。
+  现在改用 `miuix-icons-symbol`（同 `miuix` 版本）：`MiuixIcons.Symbol.HomeScreen` / `.Image` / `.Ok` / `.Replace`，
+  用 `top.yukonga.miuix.kmp.symbol.toImageVector()` 转成 `ImageVector`（`HomeButton` 是圆角方块，不是房子，概览页要用 `HomeScreen`）。
+- `isRuntimeShaderSupported` 从 `top.yukonga.miuix.kmp.blur` 移到 `top.yukonga.miuix.kmp.material`。
+- `rememberLayerBackdrop` 新签名：`rememberLayerBackdrop(backgroundColor = surface)`，旧 lambda 里没有 `drawContent()` 了。
+- 玻璃组件在 `top.yukonga.miuix.kmp.glass`：`GlassTopAppBar`、`GlassNavigationBar`、`GlassNavigationItem`、`Modifier.glass(...)`。
