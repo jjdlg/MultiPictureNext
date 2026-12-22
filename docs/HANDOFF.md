@@ -4,7 +4,7 @@
 
 ## 0. 一句话现状
 
-`MultiPicture Next` v0.1.21（`versionCode 22`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
+`MultiPicture Next` v0.1.22（`versionCode 23`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
 Kotlin 2.5.0 + Compose + Miuix 0.9.5-rc06（`miuix-ui` / `miuix-preference` / `miuix-blur` / `miuix-material` / `miuix-glass` / `miuix-icons-symbol`），
 AGP 9.5.3，R8 开启（`isMinifyEnabled` / `isShrinkResources` = true，APK ≈ 2.4 MB）。
 
@@ -94,3 +94,6 @@ gradlew.bat assembleRelease --console=plain
 - `isRuntimeShaderSupported` 从 `top.yukonga.miuix.kmp.blur` 移到 `top.yukonga.miuix.kmp.material`。
 - `rememberLayerBackdrop` 新签名：`rememberLayerBackdrop(backgroundColor = surface)`，旧 lambda 里没有 `drawContent()` 了。
 - 玻璃组件在 `top.yukonga.miuix.kmp.glass`：`GlassTopAppBar`、`GlassNavigationBar`、`GlassNavigationItem`、`Modifier.glass(...)`。
+- 图标（v0.1.22，HyperOS 4 玻璃叠卡风）：`drawable/ic_launcher_background.xml`（品牌蓝渐变 + 柔光/轻光环）、
+  `ic_launcher_foreground.xml`（三张玻璃卡片 + 照片/太阳/山 + 斜向高光 + 投影）、`ic_launcher_monochrome.xml`（单色相框镂空，
+  `fillType="evenOdd"`）；`mipmap-anydpi-v26/ic_launcher*.xml` 分别指向它们，别再把 monochrome 指回前景。

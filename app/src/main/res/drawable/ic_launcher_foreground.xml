@@ -1,23 +1,91 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 自适应图标前景：三张叠放的照片卡片 -->
+<!-- HyperOS 4 风格自适应图标前景：玻璃叠卡照片 + 柔和投影/高光 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- 底部柔和投影 -->
     <path
-        android:fillColor="#66FFFFFF"
-        android:pathData="M36,30h36a4,4 0,0 1,4 4v32a4,4 0,0 1,-4 4h-36a4,4 0,0 1,-4 -4v-32a4,4 0,0 1,4 -4z" />
+        android:fillColor="#22001A4D"
+        android:pathData="M22,76a32,5 0 1 0 64,0a32,5 0 1 0 -64,0z" />
     <path
-        android:fillColor="#99FFFFFF"
-        android:pathData="M32,35h40a4,4 0,0 1,4 4v32a4,4 0,0 1,-4 4h-40a4,4 0,0 1,-4 -4v-32a4,4 0,0 1,4 -4z" />
+        android:fillColor="#33001A4D"
+        android:pathData="M30,77a24,3.5 0 1 0 48,0a24,3.5 0 1 0 -48,0z" />
+    <!-- 后层玻璃卡片（倾斜） -->
+    <group
+        android:pivotX="50"
+        android:pivotY="46"
+        android:rotation="-11">
+        <path
+            android:fillColor="#33FFFFFF"
+            android:strokeColor="#66FFFFFF"
+            android:strokeWidth="1.2"
+            android:pathData="M38,23H62A9,9 0 0 1 71,32V60A9,9 0 0 1 62,69H38A9,9 0 0 1 29,60V32A9,9 0 0 1 38,23Z" />
+    </group>
+    <!-- 中层玻璃卡片 -->
+    <group
+        android:pivotX="54"
+        android:pivotY="50"
+        android:rotation="-4">
+        <path
+            android:fillColor="#66FFFFFF"
+            android:strokeColor="#99FFFFFF"
+            android:strokeWidth="1.2"
+            android:pathData="M39,27H65A9,9 0 0 1 74,36V62A9,9 0 0 1 65,71H39A9,9 0 0 1 30,62V36A9,9 0 0 1 39,27Z" />
+    </group>
+    <!-- 前层卡片：白色渐变玻璃 -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M30,40h44a4,4 0,0 1,4 4v30a4,4 0,0 1,-4 4h-44a4,4 0,0 1,-4 -4v-30a4,4 0,0 1,4 -4z" />
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.4"
+        android:pathData="M41,31H67A10,10 0 0 1 77,41V65A10,10 0 0 1 67,75H41A10,10 0 0 1 31,65V41A10,10 0 0 1 41,31Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="31"
+                android:startY="31"
+                android:endX="77"
+                android:endY="75">
+                <item android:color="#FFF4FBFF" android:offset="0" />
+                <item android:color="#FFC9E2FF" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- 照片区域：渐变天空 -->
     <path
-        android:fillColor="#FF3482FF"
-        android:pathData="M32,74l12,-16l9,11l6,-7l13,12z" />
+        android:pathData="M40,35H68A5,5 0 0 1 73,40V56A5,5 0 0 1 68,61H40A5,5 0 0 1 35,56V40A5,5 0 0 1 40,35Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="35"
+                android:startY="35"
+                android:endX="73"
+                android:endY="61">
+                <item android:color="#FF9AD8FF" android:offset="0" />
+                <item android:color="#FF4A8CFF" android:offset="0.6" />
+                <item android:color="#FF1E54D8" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- 太阳 -->
     <path
-        android:fillColor="#FFFFB300"
-        android:pathData="M64,52m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+        android:fillColor="#FFFFD45C"
+        android:pathData="M60.5,41a3.8,3.8 0 1 0 7.6,0a3.8,3.8 0 1 0 -7.6,0z" />
+    <!-- 远山 -->
+    <path
+        android:fillColor="#FF2F6FE6"
+        android:pathData="M39,60L49,46L57,56L62,50L71,60Z" />
+    <!-- 近山 -->
+    <path
+        android:fillColor="#FF123E8F"
+        android:pathData="M40,60L46,52L52,58L56,55L64,60Z" />
+    <!-- 玻璃高光（斜向反光带） -->
+    <path
+        android:fillColor="#26FFFFFF"
+        android:pathData="M33,60L75,38L75,46L33,68Z" />
+    <!-- 右上方漂浮气泡 -->
+    <path
+        android:fillColor="#33FFFFFF"
+        android:pathData="M76.5,26a4.5,4.5 0 1 0 9,0a4.5,4.5 0 1 0 -9,0z" />
 </vector>

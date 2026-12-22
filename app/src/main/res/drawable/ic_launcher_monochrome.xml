@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 单色分层图标（HyperOS 主题图标），系统着色时保留叠卡的层次感 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:pivotX="50"
+        android:pivotY="46"
+        android:rotation="-11">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillAlpha="0.45"
+            android:pathData="M38,23H62A9,9 0 0 1 71,32V60A9,9 0 0 1 62,69H38A9,9 0 0 1 29,60V32A9,9 0 0 1 38,23Z" />
+    </group>
+    <group
+        android:pivotX="54"
+        android:pivotY="50"
+        android:rotation="-4">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillAlpha="0.7"
+            android:pathData="M39,27H65A9,9 0 0 1 74,36V62A9,9 0 0 1 65,71H39A9,9 0 0 1 30,62V36A9,9 0 0 1 39,27Z" />
+    </group>
+    <!-- 前层卡片：外框减去照片区，形成相框 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M41,31H67A10,10 0 0 1 77,41V65A10,10 0 0 1 67,75H41A10,10 0 0 1 31,65V41A10,10 0 0 1 41,31Z M40,35H68A5,5 0 0 1 73,40V56A5,5 0 0 1 68,61H40A5,5 0 0 1 35,56V40A5,5 0 0 1 40,35Z" />
+    <!-- 相框内：太阳与山 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M60.5,41a3.8,3.8 0 1 0 7.6,0a3.8,3.8 0 1 0 -7.6,0z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M39,60L49,46L57,56L62,50L71,60Z" />
+</vector>
