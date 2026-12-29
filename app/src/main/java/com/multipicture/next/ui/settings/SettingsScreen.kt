@@ -39,7 +39,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -79,6 +78,7 @@ import top.yukonga.miuix.kmp.icon.symbol.Replace
 import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -146,6 +146,12 @@ fun SettingsScreen(resumeTick: Int) {
     ) { permissionRefresh++ }
 
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    // 切换 Tab 时列表本身会回到顶部，顶栏的折叠状态也要同步复位，否则会一直停在收起的小标题。
+    LaunchedEffect(tabIndex) {
+        scrollBehavior.state.heightOffset = 0f
+        scrollBehavior.state.contentOffset = 0f
+        scrollBehavior.state.overscrollOffset = 0f
+    }
     // 应用内文件夹选择器显示状态：null=不显示，false=主图源，true=锁屏图源
     var showFolderPicker by remember { mutableStateOf<Boolean?>(null) }
 
@@ -235,19 +241,6 @@ fun SettingsScreen(resumeTick: Int) {
                     .fillMaxSize()
                     .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier),
             ) {
-                // 顶部柔光：从顶栏下沿开始、两端透明，给卡片一层很淡的主题色底
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(300.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                0f to Color.Transparent,
-                                0.35f to scheme.primary.copy(alpha = 0.13f),
-                                1f to Color.Transparent,
-                            ),
-                        ),
-                )
             when (SettingsTab.entries[tabIndex]) {
                 SettingsTab.OVERVIEW -> OverviewTab(
                     contentPadding = contentPadding,
@@ -313,8 +306,11 @@ fun SettingsScreen(resumeTick: Int) {
 // ============================ 页面骨架 ============================
 
 /**
- * 统一的设置页骨架：`LazyColumn` + 顶部/底部沉浸避让 + 末尾 16dp 呼吸留白。
- * 底栏高度已由 Scaffold 计入 [contentPadding]，最后一项不会被胶囊导航遮住。
+ * 统一的设置页骨架：`LazyColumn` + 末尾 16dp 呼吸留白。
+ *
+ * 顶部避让做成第一个 item（参考 HyperTweak AppPage 的做法）：列表滚动时内容会钻到玻璃顶栏下方，
+ * 顶栏的 backdrop 才有内容可采样，液态玻璃和渐进模糊才会真正透出滚动的内容；
+ * 底栏高度仍交给 contentPadding，最后一项不会被胶囊导航遮住。
  */
 @Composable
 private fun SettingsPage(
@@ -327,9 +323,10 @@ private fun SettingsPage(
             .fillMaxSize()
             .overScrollVertical()
             .nestedScroll(scrollConnection),
-        contentPadding = contentPadding,
+        contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding()),
         overscrollEffect = null,
     ) {
+        item { Spacer(Modifier.height(contentPadding.calculateTopPadding() + 8.dp)) }
         content()
         item { Spacer(Modifier.height(16.dp)) }
     }
@@ -473,8 +470,9 @@ private fun OverviewTab(
 }
 
 /**
- * 概览页顶部状态卡片：柔和的主题色浅底 + 强调色对勾，三枚单行统计胶囊。
- * 已启用时用 10% 主题色铺底（比 primaryContainer 更克制），未启用时退回中性容器。
+ * 概览页顶部状态卡片：使用 Miuix 原生 Card（默认 16dp 圆角、12dp 统一左右边距），
+ * 启用时以 primaryContainer 轻着主题色，正文与诊断信息只用 Miuix 的标题/脚注层级，
+ * 不再自绘大圆角浅底与多层嵌套面板，和下方设置卡片保持同一种卡片语言。
  */
 @Composable
 private fun StatusBanner(
@@ -487,118 +485,110 @@ private fun StatusBanner(
     onApply: () -> Unit,
 ) {
     val scheme = MiuixTheme.colorScheme
-    val container = if (active) scheme.primary.copy(alpha = 0.10f) else scheme.surfaceContainerHigh
     val accent = if (active) scheme.primary else scheme.onSurfaceVariantSummary
     val titleColor = if (active) scheme.primary else scheme.onSurface
     val bodyColor = scheme.onSurfaceVariantSummary
-    val chipBg = if (active) scheme.primary.copy(alpha = 0.09f) else scheme.onSurface.copy(alpha = 0.06f)
+    val chipBg = if (active) scheme.surface.copy(alpha = 0.65f) else scheme.surfaceContainerHigh
     val chipText = if (active) scheme.primary else scheme.onSurfaceVariantSummary
 
-    Column(
+    Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp)
-            .padding(top = 6.dp, bottom = 2.dp)
-            .clip(RoundedCornerShape(22.dp))
-            .background(container)
-            .padding(horizontal = 18.dp, vertical = 16.dp),
+            .padding(top = 2.dp, bottom = 6.dp),
+        insideMargin = PaddingValues(0.dp),
+        colors = CardDefaults.defaultColors(
+            color = if (active) scheme.primaryContainer.copy(alpha = 0.75f) else scheme.surfaceContainer,
+        ),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(
-                        if (active) R.string.card_status_active else R.string.card_status_inactive,
-                    ),
-                    style = MiuixTheme.textStyles.title3,
-                    fontWeight = FontWeight.SemiBold,
-                    color = titleColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = stringResource(
-                        if (active) R.string.card_status_active_desc else R.string.card_status_inactive_desc,
-                    ),
-                    modifier = Modifier.padding(top = 3.dp),
-                    style = MiuixTheme.textStyles.footnote1,
-                    color = bodyColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(
+                            if (active) R.string.card_status_active else R.string.card_status_inactive,
+                        ),
+                        style = MiuixTheme.textStyles.title3,
+                        fontWeight = FontWeight.SemiBold,
+                        color = titleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = stringResource(
+                            if (active) R.string.card_status_active_desc else R.string.card_status_inactive_desc,
+                        ),
+                        modifier = Modifier.padding(top = 2.dp),
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = bodyColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(accent.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = MiuixIcons.Symbol.Ok.toImageVector(),
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = accent,
+                    )
+                }
             }
-            Spacer(Modifier.width(10.dp))
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(accent.copy(alpha = 0.12f)),
-                contentAlignment = Alignment.Center,
+
+            Row(
+                modifier = Modifier.padding(top = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    imageVector = MiuixIcons.Symbol.Ok.toImageVector(),
-                    contentDescription = null,
-                    modifier = Modifier.size(22.dp),
-                    tint = accent,
-                )
+                StatChip(text = indexedText, background = chipBg, color = chipText, modifier = Modifier.weight(1.3f))
+                StatChip(text = intervalText, background = chipBg, color = chipText, modifier = Modifier.weight(1f))
+                StatChip(text = lockText, background = chipBg, color = chipText, modifier = Modifier.weight(1f))
             }
-        }
 
-        Row(
-            modifier = Modifier.padding(top = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            StatChip(text = indexedText, background = chipBg, color = chipText, modifier = Modifier.weight(1.3f))
-            StatChip(text = intervalText, background = chipBg, color = chipText, modifier = Modifier.weight(1f))
-            StatChip(text = lockText, background = chipBg, color = chipText, modifier = Modifier.weight(1f))
-        }
-
-        // 运行态诊断（分区进度 / 上次切图）：收进一块浅色内嵌面板，和上面的统计胶囊区分层级
-        if (shardLine != null || switchLine != null) {
-            val panelBg = if (active) {
-                scheme.primary.copy(alpha = 0.06f)
-            } else {
-                scheme.onSurface.copy(alpha = 0.04f)
+            // 运行态诊断（分区进度 / 上次切图）：直接以脚注呈现，不再叠嵌套面板
+            if (shardLine != null || switchLine != null) {
+                Column(
+                    modifier = Modifier.padding(top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (shardLine != null) {
+                        Text(
+                            text = shardLine,
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = bodyColor.copy(alpha = 0.9f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (switchLine != null) {
+                        Text(
+                            text = switchLine,
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = bodyColor.copy(alpha = 0.75f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
-            Column(
+
+            TextButton(
+                text = stringResource(
+                    if (active) R.string.action_reapply_wallpaper else R.string.action_set_wallpaper,
+                ),
+                onClick = onApply,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 10.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(panelBg)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                if (shardLine != null) {
-                    Text(
-                        text = shardLine,
-                        style = MiuixTheme.textStyles.footnote1,
-                        color = bodyColor.copy(alpha = 0.9f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (switchLine != null) {
-                    Text(
-                        text = switchLine,
-                        style = MiuixTheme.textStyles.footnote1,
-                        color = bodyColor.copy(alpha = 0.75f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+                    .padding(top = 10.dp),
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+            )
         }
-
-        TextButton(
-            text = stringResource(
-                if (active) R.string.action_reapply_wallpaper else R.string.action_set_wallpaper,
-            ),
-            onClick = onApply,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 12.dp),
-            colors = ButtonDefaults.textButtonColorsPrimary(),
-        )
     }
 }
 

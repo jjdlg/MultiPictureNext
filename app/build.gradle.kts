@@ -43,8 +43,8 @@ android {
         applicationId = "com.multipicture.next"
         minSdk = 33
         targetSdk = 35
-        versionCode = 23
-        versionName = "0.1.22"
+        versionCode = 24
+        versionName = "0.1.23"
     }
 
     androidResources {

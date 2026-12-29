@@ -4,7 +4,7 @@
 
 ## 0. 一句话现状
 
-`MultiPicture Next` v0.1.22（`versionCode 23`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
+`MultiPicture Next` v0.1.23（`versionCode 24`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
 Kotlin 2.5.0 + Compose + Miuix 0.9.5-rc06（`miuix-ui` / `miuix-preference` / `miuix-blur` / `miuix-material` / `miuix-glass` / `miuix-icons-symbol`），
 AGP 9.5.3，R8 开启（`isMinifyEnabled` / `isShrinkResources` = true，APK ≈ 2.4 MB）。
 
@@ -94,6 +94,16 @@ gradlew.bat assembleRelease --console=plain
 - `isRuntimeShaderSupported` 从 `top.yukonga.miuix.kmp.blur` 移到 `top.yukonga.miuix.kmp.material`。
 - `rememberLayerBackdrop` 新签名：`rememberLayerBackdrop(backgroundColor = surface)`，旧 lambda 里没有 `drawContent()` 了。
 - 玻璃组件在 `top.yukonga.miuix.kmp.glass`：`GlassTopAppBar`、`GlassNavigationBar`、`GlassNavigationItem`、`Modifier.glass(...)`。
+- **主题（v0.1.23）**：`AppTheme` 用 `ThemeController(colorSchemeMode = ColorSchemeMode.MonetSystem, colorSpec = ThemeColorSpec.Spec2025)`
+  跟随系统 Monet 动态取色（不支持时自动退回浅/深色）；并在 `MiuixTheme` 内的 `SideEffect` 里按
+  `MiuixTheme.colorScheme.surface.luminance() < 0.5f` 设置 `WindowCompat.getInsetsController(window, view)`
+  的 `isAppearanceLightStatusBars / isAppearanceLightNavigationBars`（只跟系统深浅走会与 Monet 主题不一致）。
+- **设置页（v0.1.23）**：`SettingsPage` 的顶部避让做成 LazyColumn 首个 `Spacer`（顶部 inset + 8dp），
+  内容滚动时会钻到玻璃顶栏下方，`GlassTopAppBar(progressiveBlur = true)` 的 backdrop 才有内容可采样；
+  底部仍走 `contentPadding(bottom = ...)`；切 Tab 时 `LaunchedEffect(tabIndex)` 复位
+  `scrollBehavior.state.heightOffset/contentOffset/overscrollOffset`，否则顶栏会停在收起的小标题。
+  `StatusBanner` 改用 Miuix 原生 `Card`（`CardDefaults.defaultColors`，启用时 `primaryContainer.copy(alpha = 0.75f)`，
+  默认 16dp 圆角、12dp 左右边距），诊断行改为普通脚注文字，不再自绘 22dp 大圆角与 300dp 竖向柔光。
 - 图标（v0.1.22，HyperOS 4 玻璃叠卡风）：`drawable/ic_launcher_background.xml`（品牌蓝渐变 + 柔光/轻光环）、
   `ic_launcher_foreground.xml`（三张玻璃卡片 + 照片/太阳/山 + 斜向高光 + 投影）、`ic_launcher_monochrome.xml`（单色相框镂空，
   `fillType="evenOdd"`）；`mipmap-anydpi-v26/ic_launcher*.xml` 分别指向它们，别再把 monochrome 指回前景。

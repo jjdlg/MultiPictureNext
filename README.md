@@ -65,10 +65,10 @@
 ### 界面
 
 - **HyperOS 风格三段式**：`Scaffold` + 可折叠大标题 + 底部悬浮胶囊导航（概览 / 显示 / 切换），Edge-to-Edge 沉浸，页面内容按分组拆成三张短列表，单页不再无限下拉。
-- **官方图标 + 主题色柔光**：导航与状态卡使用 Miuix 官方 `miuix-icons-symbol` 符号图标；内容顶部叠一层很淡的主题色竖向柔光（两端透明，无硬边），卡片与分组标题浮在上面更有层次。
-- **液态玻璃顶栏与悬浮底栏**：顶栏改用 `miuix-glass` 的 `GlassTopAppBar`（`progressiveBlur` + `LayerBackdrop`，滚动折叠时呈磨砂玻璃），底部导航改为悬浮胶囊 `GlassNavigationBar`（玻璃材质 + 选中指示胶囊），内容实时透过玻璃模糊显示。
+- **官方图标 + Monet 主题色**：导航与状态卡使用 Miuix 官方 `miuix-icons-symbol` 符号图标；主题用 `ThemeController(ColorSchemeMode.MonetSystem, ThemeColorSpec.Spec2025)` 跟随系统 Monet 动态取色（Android 12+ 取壁纸主色，不支持时退回默认浅/深色），状态栏/导航栏图标深浅也跟随应用主题变化。
+- **液态玻璃顶栏与悬浮底栏**：顶栏使用 `miuix-glass` 的 `GlassTopAppBar`（`progressiveBlur` + `LayerBackdrop`），底部导航为紧凑悬浮胶囊 `GlassNavigationBar`（玻璃材质 + 选中指示胶囊）；内容滚动时会钻到玻璃栏下方，顶栏/底栏实时透出模糊内容。
 - **设置项分组重排**：概览按「文件夹 → 包含子文件夹 → 存储权限 → 重新统计」排列；显示页拆为「画面 / 方向与兼容 / 桌面滚动」三组；切换页拆为「切换节奏 / 手势与返回 / 过渡效果 / 锁屏与省电」四组，切换动画为「无」时自动隐藏过渡时长选项。
-- **状态大卡**：壁纸启用后整卡切成主题色浅底（`primary` 10%），右侧大号 ✓，下方三枚胶囊显示张数 / 间隔 / 锁屏模式，再用一块内嵌面板实时显示「分区 18/23 · 本区 0/6 · 59 分后轮换」与「上次切图 19 秒前 · 自动切 89 次」。
+- **状态大卡**：采用 Miuix 原生 `Card` 卡片语言（16dp 圆角、统一 12dp 边距），壁纸启用时用 `primaryContainer` 轻着主题色；上方标题 + ✓，下方三枚胶囊显示张数 / 间隔 / 锁屏模式，再用两行脚注实时显示「分区 18/23 · 本区 0/6 · 59 分后轮换」与「上次切图 19 秒前 · 自动切 89 次」。
 
 ### 图库与加载
 
@@ -130,7 +130,7 @@
 | 项 | 版本 / 说明 |
 | --- | --- |
 | 语言 | Kotlin 2.5.0 |
-| UI | Jetpack Compose + Miuix 0.9.5-rc06（`top.yukonga.miuix.kmp`，HyperOS 风格 Compose 组件库） |
+| UI | Jetpack Compose + Miuix 0.9.5-rc06（`top.yukonga.miuix.kmp`，HyperOS 风格 Compose 组件库；Monet 动态取色 + `Spec2025` 色板） |
 | 构建 | AGP 9.5.3 / Gradle Wrapper |
 | 编译目标 | `compileSdk 37.2`、`targetSdk 35`、`minSdk 33`（Android 13+） |
 | JDK | **17** |
@@ -146,7 +146,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 最新版本 | `v0.1.22`（`versionCode 23`，约 2.4 MB） |
+| 最新版本 | `v0.1.23`（`versionCode 24`，约 2.4 MB） |
 | 包名 | `com.multipicture.next` |
 | 安装要求 | Android 13 及以上（`minSdk 33`），无 CPU 架构限制 |
 | 签名 | 项目正式证书，V1 / V2 / V3 全签名，可覆盖升级 |
