@@ -90,4 +90,12 @@
         <item>通透</item>
     </string-array>
 
+    <!-- 设置页背景遮罩 -->
+    <string-array name="ui_bg_scrim_entries">
+        <item>无</item>
+        <item>浅</item>
+        <item>中</item>
+        <item>深</item>
+    </string-array>
+
 </resources>

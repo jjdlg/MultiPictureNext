@@ -195,6 +195,7 @@ object WallpaperPrefs {
     const val KEY_UI_CARD_STYLE = "ui_card_style"
     const val KEY_UI_BG_IMAGE = "ui_bg_image"
     const val KEY_UI_GLASS_BARS = "ui_glass_bars"
+    const val KEY_UI_BG_SCRIM = "ui_bg_scrim"
 
     const val DEFAULT_ORDER = 1              // 按文件名
     const val DEFAULT_SCALE_MODE = 0         // 铺满全屏
@@ -225,6 +226,7 @@ object WallpaperPrefs {
     const val DEFAULT_UI_PAGE_SCALE = 1
     const val DEFAULT_UI_CARD_STYLE = 0
     const val DEFAULT_UI_GLASS_BARS = true
+    const val DEFAULT_UI_BG_SCRIM = 0
 
     /** 与 R.array.interval_entries 一一对应的切换间隔（毫秒）；最后一项 0 = 从不。 */
     val INTERVAL_MS = longArrayOf(30_000L, 60_000L, 300_000L, 900_000L, 3_600_000L, 0L)
@@ -248,6 +250,9 @@ object WallpaperPrefs {
 
     /** 与 R.array.ui_card_style_entries 一一对应的卡片透明度（1 = 实色）。 */
     val UI_CARD_ALPHAS = floatArrayOf(1f, 0.82f, 0.62f)
+
+    /** 与 R.array.ui_bg_scrim_entries 一一对应的背景图主题色蒙层透明度。 */
+    val UI_BG_SCRIMS = floatArrayOf(0f, 0.2f, 0.4f, 0.6f)
 
     fun intervalMsOf(index: Int): Long = INTERVAL_MS.getOrElse(index) { 0L }
 

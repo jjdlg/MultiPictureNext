@@ -128,9 +128,14 @@ private class AppearanceState(context: Context) {
         prefs.getBoolean(WallpaperPrefs.KEY_UI_GLASS_BARS, WallpaperPrefs.DEFAULT_UI_GLASS_BARS),
     )
     var backgroundUri by mutableStateOf(prefs.getString(WallpaperPrefs.KEY_UI_BG_IMAGE, null))
+    var bgScrimIndex by mutableIntStateOf(
+        prefs.getInt(WallpaperPrefs.KEY_UI_BG_SCRIM, WallpaperPrefs.DEFAULT_UI_BG_SCRIM)
+            .coerceIn(0, WallpaperPrefs.UI_BG_SCRIMS.lastIndex),
+    )
 
     val pageScale: Float get() = WallpaperPrefs.UI_PAGE_SCALES[pageScaleIndex]
     val cardAlpha: Float get() = WallpaperPrefs.UI_CARD_ALPHAS[cardStyleIndex]
+    val bgScrimAlpha: Float get() = WallpaperPrefs.UI_BG_SCRIMS[bgScrimIndex]
 
     fun changePageScale(index: Int) {
         pageScaleIndex = index
@@ -145,6 +150,11 @@ private class AppearanceState(context: Context) {
     fun changeGlassBars(enabled: Boolean) {
         glassBars = enabled
         prefs.edit { putBoolean(WallpaperPrefs.KEY_UI_GLASS_BARS, enabled) }
+    }
+
+    fun changeBgScrim(index: Int) {
+        bgScrimIndex = index
+        prefs.edit { putInt(WallpaperPrefs.KEY_UI_BG_SCRIM, index) }
     }
 
     fun changeBackgroundUri(uri: String?) {
@@ -318,6 +328,8 @@ fun SettingsScreen(resumeTick: Int) {
                     .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier),
             ) {
                 // 应用背景图画在内容层内部：玻璃顶栏 / 底栏采样 backdrop 时连背景图一起模糊。
+                // 默认不叠整屏遮罩：卡片自带底色负责可读性，背景图保持原色；
+                // 需要时可选用「背景遮罩」叠加主题色蒙层。
                 if (background != null) {
                     Image(
                         bitmap = background,
@@ -325,11 +337,14 @@ fun SettingsScreen(resumeTick: Int) {
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop,
                     )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(scheme.surface.copy(alpha = 0.5f)),
-                    )
+                    val scrim = appearance.bgScrimAlpha
+                    if (scrim > 0f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(scheme.surface.copy(alpha = scrim)),
+                        )
+                    }
                 }
             when (SettingsTab.entries[tabIndex]) {
                 SettingsTab.OVERVIEW -> OverviewTab(
@@ -770,6 +785,7 @@ private fun AppearancePreferences(appearance: AppearanceState) {
     val context = LocalContext.current
     val pageScaleItems = stringArrayResource(R.array.ui_page_scale_entries).toList()
     val cardStyleItems = stringArrayResource(R.array.ui_card_style_entries).toList()
+    val scrimItems = stringArrayResource(R.array.ui_bg_scrim_entries).toList()
     val pickBackground = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
@@ -828,6 +844,18 @@ private fun AppearancePreferences(appearance: AppearanceState) {
             summary = stringResource(R.string.pref_ui_bg_image_change_summary),
             onClick = { pickBackground.launch(arrayOf("image/*")) },
         )
+        GlassDropdownPreference(
+            backdrop = LocalPageBackdrop.current,
+            title = stringResource(R.string.pref_ui_bg_scrim),
+            summary = stringResource(
+                UI_BG_SCRIM_SUMMARIES[
+                    appearance.bgScrimIndex.coerceIn(0, UI_BG_SCRIM_SUMMARIES.lastIndex)
+                ],
+            ),
+            items = scrimItems,
+            selectedIndex = appearance.bgScrimIndex,
+            onSelectedIndexChange = { appearance.changeBgScrim(it) },
+        )
         ArrowPreference(
             title = stringResource(R.string.pref_ui_bg_image_clear),
             summary = stringResource(R.string.pref_ui_bg_image_clear_summary),
@@ -846,6 +874,13 @@ private val UI_CARD_STYLE_SUMMARIES = listOf(
     R.string.pref_ui_card_style_summary_default,
     R.string.pref_ui_card_style_summary_soft,
     R.string.pref_ui_card_style_summary_clear,
+)
+
+private val UI_BG_SCRIM_SUMMARIES = listOf(
+    R.string.pref_ui_bg_scrim_summary_none,
+    R.string.pref_ui_bg_scrim_summary_light,
+    R.string.pref_ui_bg_scrim_summary_medium,
+    R.string.pref_ui_bg_scrim_summary_deep,
 )
 
 private val SCALE_SUMMARIES = listOf(

@@ -108,6 +108,11 @@
     <string name="pref_ui_bg_image_change_summary">已选择，点按更换</string>
     <string name="pref_ui_bg_image_clear">清除背景图</string>
     <string name="pref_ui_bg_image_clear_summary">恢复纯色背景</string>
+    <string name="pref_ui_bg_scrim">背景遮罩</string>
+    <string name="pref_ui_bg_scrim_summary_none">背景原色显示</string>
+    <string name="pref_ui_bg_scrim_summary_light">20% 主题色蒙层，抬升小标题可读性</string>
+    <string name="pref_ui_bg_scrim_summary_medium">40% 主题色蒙层</string>
+    <string name="pref_ui_bg_scrim_summary_deep">60% 主题色蒙层，接近纯色</string>
     <string name="pref_ui_glass_bars">液态玻璃栏</string>
     <string name="pref_ui_glass_bars_summary_on">顶栏与底栏模糊采样下方内容</string>
     <string name="pref_ui_glass_bars_summary_off">使用纯色顶栏与底栏</string>
