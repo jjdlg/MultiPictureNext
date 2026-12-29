@@ -190,6 +190,12 @@ object WallpaperPrefs {
     const val KEY_REFLECTION_ALPHA = "reflection_alpha"
     const val KEY_POWER_SAVE = "pause_power_saver"
 
+    // ---- 设置页界面外观（仅 UI 使用，壁纸服务不读取） ----
+    const val KEY_UI_PAGE_SCALE = "ui_page_scale"
+    const val KEY_UI_CARD_STYLE = "ui_card_style"
+    const val KEY_UI_BG_IMAGE = "ui_bg_image"
+    const val KEY_UI_GLASS_BARS = "ui_glass_bars"
+
     const val DEFAULT_ORDER = 1              // 按文件名
     const val DEFAULT_SCALE_MODE = 0         // 铺满全屏
     const val DEFAULT_BACKGROUND = 0         // 黑色
@@ -215,6 +221,11 @@ object WallpaperPrefs {
     const val DEFAULT_REFLECTION_ALPHA = 0   // 淡
     const val DEFAULT_POWER_SAVE = true
 
+    // ---- 设置页界面外观（仅 UI 使用） ----
+    const val DEFAULT_UI_PAGE_SCALE = 1
+    const val DEFAULT_UI_CARD_STYLE = 0
+    const val DEFAULT_UI_GLASS_BARS = true
+
     /** 与 R.array.interval_entries 一一对应的切换间隔（毫秒）；最后一项 0 = 从不。 */
     val INTERVAL_MS = longArrayOf(30_000L, 60_000L, 300_000L, 900_000L, 3_600_000L, 0L)
 
@@ -231,6 +242,12 @@ object WallpaperPrefs {
 
     /** 与 R.array.reflection_alpha_entries 一一对应的倒影最大不透明度（0..1）。 */
     val REFLECTION_MAX_ALPHAS = floatArrayOf(0.4f, 0.6f, 0.8f)
+
+    /** 与 R.array.ui_page_scale_entries 一一对应的设置页缩放比例。 */
+    val UI_PAGE_SCALES = floatArrayOf(0.92f, 1.0f, 1.08f)
+
+    /** 与 R.array.ui_card_style_entries 一一对应的卡片透明度（1 = 实色）。 */
+    val UI_CARD_ALPHAS = floatArrayOf(1f, 0.82f, 0.62f)
 
     fun intervalMsOf(index: Int): Long = INTERVAL_MS.getOrElse(index) { 0L }
 

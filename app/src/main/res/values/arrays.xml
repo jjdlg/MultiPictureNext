@@ -77,4 +77,17 @@
         <item>每 6 小时</item>
     </string-array>
 
+    <!-- 设置页界面缩放 -->
+    <string-array name="ui_page_scale_entries">
+        <item>小</item>
+        <item>标准</item>
+        <item>大</item>
+    </string-array>
+    <!-- 设置页卡片材质 -->
+    <string-array name="ui_card_style_entries">
+        <item>默认</item>
+        <item>半透明</item>
+        <item>通透</item>
+    </string-array>
+
 </resources>

@@ -4,7 +4,7 @@
 
 ## 0. 一句话现状
 
-`MultiPicture Next` v0.1.23（`versionCode 24`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
+`MultiPicture Next` v0.1.24（`versionCode 25`），`minSdk 33` / `targetSdk 35` / `compileSdk 37.2`，
 Kotlin 2.5.0 + Compose + Miuix 0.9.5-rc06（`miuix-ui` / `miuix-preference` / `miuix-blur` / `miuix-material` / `miuix-glass` / `miuix-icons-symbol`），
 AGP 9.5.3，R8 开启（`isMinifyEnabled` / `isShrinkResources` = true，APK ≈ 2.4 MB）。
 
@@ -104,6 +104,7 @@ gradlew.bat assembleRelease --console=plain
   `scrollBehavior.state.heightOffset/contentOffset/overscrollOffset`，否则顶栏会停在收起的小标题。
   `StatusBanner` 改用 Miuix 原生 `Card`（`CardDefaults.defaultColors`，启用时 `primaryContainer.copy(alpha = 0.75f)`，
   默认 16dp 圆角、12dp 左右边距），诊断行改为普通脚注文字，不再自绘 22dp 大圆角与 300dp 竖向柔光。
+- **界面选项（v0.1.24）**：显示页「界面」分组由 `AppearancePreferences` 实现，状态在 `AppearanceState`（读写 `WallpaperPrefs.KEY_UI_*`）。`pageScale` 经 `CompositionLocalProvider(LocalDensity provides Density(systemDensity.density * pageScale, systemDensity.fontScale))` 缩放整页；`cardAlpha` 经 `LocalCardAlpha` 传给 `SettingsCard` 的 `surfaceContainer.copy(alpha = ...)`（三档 `UI_CARD_ALPHAS = [1f, 0.82f, 0.62f]`）；`glassBars = false` 时 `effectiveBackdrop = null` 且 `progressiveBlur = false`，顶栏/底栏退回纯色；`backgroundUri` 用 `OpenDocument() + takePersistableUriPermission`，`loadAppBackground()` 在 IO 线程用 `ImageDecoder` 缩到宽 1080，绘制在 `layerBackdrop` 内容层最底层并叠 `surface.copy(alpha = 0.5f)` 蒙层，玻璃栏采样 backdrop 时连背景一起模糊。下拉统一 `GlassDropdownPreference(backdrop = LocalPageBackdrop.current, ...)`；`Scaffold` 默认自带 `MiuixPopupHost`，无需另挂。改带 setter 的属性时注意别写同名 `setXxx` 函数（会与属性 setter JVM 签名冲突，函数应叫 `changeXxx`）。
 - 图标（v0.1.22，HyperOS 4 玻璃叠卡风）：`drawable/ic_launcher_background.xml`（品牌蓝渐变 + 柔光/轻光环）、
   `ic_launcher_foreground.xml`（三张玻璃卡片 + 照片/太阳/山 + 斜向高光 + 投影）、`ic_launcher_monochrome.xml`（单色相框镂空，
   `fillType="evenOdd"`）；`mipmap-anydpi-v26/ic_launcher*.xml` 分别指向它们，别再把 monochrome 指回前景。

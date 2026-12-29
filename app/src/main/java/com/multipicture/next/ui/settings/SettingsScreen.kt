@@ -1,11 +1,15 @@
 package com.multipicture.next.ui.settings
 
 import android.content.Context
+import android.content.Intent
+import android.graphics.ImageDecoder
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.ArrayRes
 import androidx.annotation.StringRes
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,7 +30,9 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.getValue
@@ -36,20 +42,26 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import com.multipicture.next.BuildConfig
@@ -63,9 +75,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.glass.GlassDropdownPreference
 import top.yukonga.miuix.kmp.glass.GlassNavigationBar
 import top.yukonga.miuix.kmp.glass.GlassNavigationItem
 import top.yukonga.miuix.kmp.glass.GlassTopAppBar
@@ -88,7 +102,6 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
-import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -99,6 +112,54 @@ import java.text.NumberFormat
 
 /** 液态玻璃开关：设备不支持 RuntimeShader 时自动退化为不透明表面。 */
 private const val GLASS_ENABLED = true
+
+/** 设置页外观偏好（仅界面使用；默认值 / 缩放比例 / 卡片透明度在 [WallpaperPrefs] 中）。 */
+private class AppearanceState(context: Context) {
+    private val prefs = WallpaperPrefs.prefs(context)
+    var pageScaleIndex by mutableIntStateOf(
+        prefs.getInt(WallpaperPrefs.KEY_UI_PAGE_SCALE, WallpaperPrefs.DEFAULT_UI_PAGE_SCALE)
+            .coerceIn(0, WallpaperPrefs.UI_PAGE_SCALES.lastIndex),
+    )
+    var cardStyleIndex by mutableIntStateOf(
+        prefs.getInt(WallpaperPrefs.KEY_UI_CARD_STYLE, WallpaperPrefs.DEFAULT_UI_CARD_STYLE)
+            .coerceIn(0, WallpaperPrefs.UI_CARD_ALPHAS.lastIndex),
+    )
+    var glassBars by mutableStateOf(
+        prefs.getBoolean(WallpaperPrefs.KEY_UI_GLASS_BARS, WallpaperPrefs.DEFAULT_UI_GLASS_BARS),
+    )
+    var backgroundUri by mutableStateOf(prefs.getString(WallpaperPrefs.KEY_UI_BG_IMAGE, null))
+
+    val pageScale: Float get() = WallpaperPrefs.UI_PAGE_SCALES[pageScaleIndex]
+    val cardAlpha: Float get() = WallpaperPrefs.UI_CARD_ALPHAS[cardStyleIndex]
+
+    fun changePageScale(index: Int) {
+        pageScaleIndex = index
+        prefs.edit { putInt(WallpaperPrefs.KEY_UI_PAGE_SCALE, index) }
+    }
+
+    fun changeCardStyle(index: Int) {
+        cardStyleIndex = index
+        prefs.edit { putInt(WallpaperPrefs.KEY_UI_CARD_STYLE, index) }
+    }
+
+    fun changeGlassBars(enabled: Boolean) {
+        glassBars = enabled
+        prefs.edit { putBoolean(WallpaperPrefs.KEY_UI_GLASS_BARS, enabled) }
+    }
+
+    fun changeBackgroundUri(uri: String?) {
+        backgroundUri = uri
+        prefs.edit {
+            if (uri == null) remove(WallpaperPrefs.KEY_UI_BG_IMAGE) else putString(WallpaperPrefs.KEY_UI_BG_IMAGE, uri)
+        }
+    }
+}
+
+/** 页面内容层 backdrop：玻璃下拉 / 弹窗也采样同一份模糊结果。 */
+private val LocalPageBackdrop = staticCompositionLocalOf<Backdrop?> { null }
+
+/** 卡片透明度（1 = 实色；半透明 / 通透时透出应用背景图）。 */
+private val LocalCardAlpha = compositionLocalOf { 1f }
 
 /**
  * 内容层采样器：内容容器挂 [layerBackdrop]，顶栏与悬浮底栏通过 miuix-glass 组件采样它的
@@ -134,6 +195,12 @@ fun SettingsScreen(resumeTick: Int) {
     val scrollBehavior = MiuixScrollBehavior()
     val backdrop = rememberGlassBackdrop()
     val prefs = remember { WallpaperPrefs.prefs(context) }
+    val appearance = remember { AppearanceState(context) }
+    val background = produceState<ImageBitmap?>(initialValue = null, appearance.backgroundUri) {
+        value = withContext(Dispatchers.IO) { loadAppBackground(context, appearance.backgroundUri) }
+    }.value
+    val glassBars = appearance.glassBars
+    val effectiveBackdrop: Backdrop? = if (glassBars) backdrop else null
 
     var permissionRefresh by remember { mutableIntStateOf(0) }
     var folderRefresh by remember { mutableIntStateOf(0) }
@@ -193,7 +260,16 @@ fun SettingsScreen(resumeTick: Int) {
         }
     }
 
+    val systemDensity = LocalDensity.current
+    val density = remember(systemDensity, appearance.pageScale) {
+        Density(systemDensity.density * appearance.pageScale, systemDensity.fontScale)
+    }
     val scheme = MiuixTheme.colorScheme
+    CompositionLocalProvider(
+        LocalDensity provides density,
+        LocalCardAlpha provides appearance.cardAlpha,
+        LocalPageBackdrop provides effectiveBackdrop,
+    ) {
     Box(modifier = Modifier.fillMaxSize().background(scheme.surface)) {
         Scaffold(
             containerColor = Color.Transparent,
@@ -203,8 +279,8 @@ fun SettingsScreen(resumeTick: Int) {
                     title = stringResource(tab.label),
                     largeTitle = stringResource(tab.largeTitle),
                     scrollBehavior = scrollBehavior,
-                    backdrop = backdrop,
-                    progressiveBlur = true,
+                    backdrop = effectiveBackdrop,
+                    progressiveBlur = glassBars,
                 )
             },
             bottomBar = {
@@ -225,7 +301,7 @@ fun SettingsScreen(resumeTick: Int) {
                         items = navItems,
                         selectedIndex = tabIndex,
                         onSelect = { tabIndex = it },
-                        backdrop = backdrop,
+                        backdrop = effectiveBackdrop,
                         modifier = Modifier.width(240.dp),
                     )
                 }
@@ -241,6 +317,20 @@ fun SettingsScreen(resumeTick: Int) {
                     .fillMaxSize()
                     .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier),
             ) {
+                // 应用背景图画在内容层内部：玻璃顶栏 / 底栏采样 backdrop 时连背景图一起模糊。
+                if (background != null) {
+                    Image(
+                        bitmap = background,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(scheme.surface.copy(alpha = 0.5f)),
+                    )
+                }
             when (SettingsTab.entries[tabIndex]) {
                 SettingsTab.OVERVIEW -> OverviewTab(
                     contentPadding = contentPadding,
@@ -270,6 +360,7 @@ fun SettingsScreen(resumeTick: Int) {
                 SettingsTab.DISPLAY -> DisplayTab(
                     contentPadding = contentPadding,
                     scrollConnection = scrollConnection,
+                    appearance = appearance,
                 )
 
                 SettingsTab.SWITCH -> SwitchTab(
@@ -300,6 +391,7 @@ fun SettingsScreen(resumeTick: Int) {
                 onDismiss = { showFolderPicker = null },
             )
         }
+    }
     }
 }
 
@@ -621,6 +713,7 @@ private fun RowScope.StatChip(
 private fun DisplayTab(
     contentPadding: PaddingValues,
     scrollConnection: NestedScrollConnection,
+    appearance: AppearanceState,
 ) {
     SettingsPage(contentPadding, scrollConnection) {
         item { SmallTitle(text = stringResource(R.string.group_display)) }
@@ -661,8 +754,99 @@ private fun DisplayTab(
 
         item { SmallTitle(text = stringResource(R.string.group_scroll)) }
         item { ScrollPreferences() }
+
+        item { SmallTitle(text = stringResource(R.string.group_interface)) }
+        item {
+            SettingsCard {
+                AppearancePreferences(appearance)
+            }
+        }
     }
 }
+
+/** 界面外观：页面缩放 / 卡片材质 / 玻璃栏 / 应用背景图。 */
+@Composable
+private fun AppearancePreferences(appearance: AppearanceState) {
+    val context = LocalContext.current
+    val pageScaleItems = stringArrayResource(R.array.ui_page_scale_entries).toList()
+    val cardStyleItems = stringArrayResource(R.array.ui_card_style_entries).toList()
+    val pickBackground = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            appearance.changeBackgroundUri(uri.toString())
+        }
+    }
+    GlassDropdownPreference(
+        backdrop = LocalPageBackdrop.current,
+        title = stringResource(R.string.pref_ui_page_scale),
+        summary = stringResource(
+            UI_PAGE_SCALE_SUMMARIES[
+                appearance.pageScaleIndex.coerceIn(0, UI_PAGE_SCALE_SUMMARIES.lastIndex)
+            ],
+        ),
+        items = pageScaleItems,
+        selectedIndex = appearance.pageScaleIndex,
+        onSelectedIndexChange = { appearance.changePageScale(it) },
+    )
+    GlassDropdownPreference(
+        backdrop = LocalPageBackdrop.current,
+        title = stringResource(R.string.pref_ui_card_style),
+        summary = stringResource(
+            UI_CARD_STYLE_SUMMARIES[
+                appearance.cardStyleIndex.coerceIn(0, UI_CARD_STYLE_SUMMARIES.lastIndex)
+            ],
+        ),
+        items = cardStyleItems,
+        selectedIndex = appearance.cardStyleIndex,
+        onSelectedIndexChange = { appearance.changeCardStyle(it) },
+    )
+    SwitchPreference(
+        checked = appearance.glassBars,
+        onCheckedChange = { appearance.changeGlassBars(it) },
+        title = stringResource(R.string.pref_ui_glass_bars),
+        summary = stringResource(
+            if (appearance.glassBars) R.string.pref_ui_glass_bars_summary_on
+            else R.string.pref_ui_glass_bars_summary_off,
+        ),
+    )
+    if (appearance.backgroundUri == null) {
+        ArrowPreference(
+            title = stringResource(R.string.pref_ui_bg_image),
+            summary = stringResource(R.string.pref_ui_bg_image_summary),
+            onClick = { pickBackground.launch(arrayOf("image/*")) },
+        )
+    } else {
+        ArrowPreference(
+            title = stringResource(R.string.pref_ui_bg_image_change),
+            summary = stringResource(R.string.pref_ui_bg_image_change_summary),
+            onClick = { pickBackground.launch(arrayOf("image/*")) },
+        )
+        ArrowPreference(
+            title = stringResource(R.string.pref_ui_bg_image_clear),
+            summary = stringResource(R.string.pref_ui_bg_image_clear_summary),
+            onClick = { appearance.changeBackgroundUri(null) },
+        )
+    }
+}
+
+private val UI_PAGE_SCALE_SUMMARIES = listOf(
+    R.string.pref_ui_page_scale_summary_small,
+    R.string.pref_ui_page_scale_summary_standard,
+    R.string.pref_ui_page_scale_summary_large,
+)
+
+private val UI_CARD_STYLE_SUMMARIES = listOf(
+    R.string.pref_ui_card_style_summary_default,
+    R.string.pref_ui_card_style_summary_soft,
+    R.string.pref_ui_card_style_summary_clear,
+)
 
 private val SCALE_SUMMARIES = listOf(
     R.string.pref_scale_mode_summary_crop,
@@ -741,7 +925,8 @@ private fun SwitchTab(
         item { SmallTitle(text = stringResource(R.string.group_transition)) }
         item {
             SettingsCard {
-                WindowDropdownPreference(
+                GlassDropdownPreference(
+                    backdrop = LocalPageBackdrop.current,
                     items = transitionItems,
                     selectedIndex = transitionIndex,
                     title = stringResource(R.string.pref_transition),
@@ -993,7 +1178,8 @@ private fun LockScalePreference() {
     } else {
         stringResource(SCALE_SUMMARIES[(selected - 1).coerceIn(0, SCALE_SUMMARIES.lastIndex)])
     }
-    WindowDropdownPreference(
+    GlassDropdownPreference(
+        backdrop = LocalPageBackdrop.current,
         items = items,
         selectedIndex = selected,
         title = stringResource(R.string.pref_lock_scale_mode),
@@ -1014,6 +1200,9 @@ private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
             .padding(horizontal = 12.dp)
             .padding(bottom = 6.dp),
         insideMargin = PaddingValues(0.dp),
+        colors = CardDefaults.defaultColors(
+            color = MiuixTheme.colorScheme.surfaceContainer.copy(alpha = LocalCardAlpha.current),
+        ),
         content = content,
     )
 }
@@ -1032,7 +1221,8 @@ private fun PrefDropdown(
     var selected by remember {
         mutableIntStateOf(prefs.getInt(key, default).coerceIn(0, items.lastIndex))
     }
-    WindowDropdownPreference(
+    GlassDropdownPreference(
+        backdrop = LocalPageBackdrop.current,
         items = items,
         selectedIndex = selected,
         title = stringResource(title),
@@ -1150,6 +1340,26 @@ private fun formatShardRemaining(ms: Long): String {
         totalSeconds >= 60L -> "${totalSeconds / 60L} 分"
         else -> "${totalSeconds} 秒"
     }
+}
+
+/** 解码设置页背景图：限制到 1080 宽以内，避免直接解码大图 OOM；失败返回 null。 */
+private fun loadAppBackground(context: Context, uriString: String?): ImageBitmap? {
+    if (uriString.isNullOrBlank()) return null
+    return runCatching {
+        val source = ImageDecoder.createSource(context.contentResolver, Uri.parse(uriString))
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val targetWidth = 1080
+            if (info.size.width > targetWidth) {
+                val scale = targetWidth.toFloat() / info.size.width
+                decoder.setTargetSize(
+                    targetWidth,
+                    (info.size.height * scale).toInt().coerceAtLeast(1),
+                )
+            }
+        }
+        bitmap.asImageBitmap()
+    }.getOrNull()
 }
 
 private fun Context.toast(@StringRes message: Int) {
